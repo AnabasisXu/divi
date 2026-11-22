@@ -5,6 +5,7 @@
 - 词表常驻左侧，滚动分页；输入即过滤，命中高亮
 - 词条正文在右侧 iframe 中渲染，`.mdd` 里的 CSS / JS / 图片按需取用
 - 支持 MDict v1.x / v2.0、`Encrypted=2`、UTF-8 / UTF-16 / GBK 等编码、`@@@LINK=` 重定向
+- 一次可加载多部词典（文件或目录），按词典切换浏览；词表索引按词典惰性构建
 - 记录块内存映射 + 按需解压，常驻内存接近文件大小
 
 ## 快速开始
@@ -12,17 +13,27 @@
 ```sh
 prev dictionary.mdx
 # prev: 68584 headwords from dictionary.mdx
-# prev: 18316 resources from 1 mdd file(s)
 # listening on http://127.0.0.1:3030/mdx-preview/
 ```
 
-打开打印出的地址即可。放在 GoldenDict 词典目录里运行时，会自动加载同名的 `dictionary.mdd`、`dictionary.1.mdd`、`dictionary.2.mdd`。
+```sh
+prev ~/Dictionaries            # 递归加载目录下所有 .mdx
+# prev: 12 dictionaries, 2843100 entries
+# listening on http://127.0.0.1:3030/mdx-preview/
+```
+
+```sh
+prev a.mdx b.mdx --port 8080 --base ""
+```
+
+打开打印出的地址即可。放在 GoldenDict 词典目录里运行时，每部词典自动加载同名的 `dictionary.mdd`、`dictionary.1.mdd`、`dictionary.2.mdd`。
 
 ### 参数
 
 ```
-prev <dictionary.mdx> [--port N] [--base PATH]
+prev <path>... [--port N] [--base PATH]
 
+  <path>        .mdx 文件，或目录（递归查找 *.mdx）
   --port N      监听端口，默认 3030（只绑定 127.0.0.1）
   --base PATH   公开挂载前缀，默认 /mdx-preview
   -h, --help    输出版本与用法后退出
@@ -31,6 +42,7 @@ prev <dictionary.mdx> [--port N] [--base PATH]
 - `--base ""` 表示挂在站点根路径（`http://127.0.0.1:3030/`）
 - 前缀可以是 `mdx-preview`、`/mdx-preview/` 等写法，自动规范化
 - 环境变量 `PREVIEW_BASE` 可覆盖 `--base`
+- 目录递归不跟随符号链接目录；同一文件重复给出只加载一次；解析失败的词典跳过并打印原因
 
 ## 界面与快捷键
 
@@ -45,21 +57,25 @@ prev <dictionary.mdx> [--port N] [--base PATH]
 | Home / End | 无关键字时直接跳到词典的最前/最后一条；有关键字时跳到已加载结果的首/尾 |
 | F5 | 随机查一个词条，词头填入搜索框并加载 |
 | Ctrl+L | 回到搜索框并全选 |
-| Alt+← / Alt+→ | 在访问过的词条间后退 / 前进 |
+| Ctrl+K / 搜索框下方词典按钮 | 打开词典选择浮层：输入过滤、↑/↓ 选择、Enter 切换、Esc 关闭 |
+| Alt+1 … Alt+9 | 直接切到第 1–9 部词典 |
+| Alt+← / Alt+→ | 在访问过的词条间后退 / 前进（可跨词典） |
 | 搜索框右侧按钮 | `↑` 正序 / `↓` 倒序（词典文件原序的正向或反向），刷新后保持 |
 | 搜索框下方首字条 | 跳到该字符在词典中的第一处；CJK 等按出现位置均匀采样，最多 48 个桶；只有一个词头的桶不显示 |
 | 左栏分隔条 | 拖动调整宽度（存 localStorage），双击复位 260 px |
 | Ctrl + 滚轮 | 浏览器自带缩放，不再单独实现 |
 
-状态栏显示词条总数与词典名称（文件名去掉扩展名）。
+状态栏显示当前词典的词条总数与名称；多部词典时附带 `(当前/总数)`。每部词典的搜索词、翻页位置和选中行在切换时各自保留，刷新后按词典名恢复上次使用的词典。
 
 ## 实现要点
 
 - **解析**：单文件内实现 MDict v2/v1 读取，`Encrypted=2` 的 key block info 用 RIPEMD128 + 滚动 XOR 还原
-- **内存**：`mmap` 整个 `.mdx`，只保留 key 索引与记录块目录；取词条时按需解压所在记录块并切片
+- **启动**：只 `mmap` 文件和解析头部、记录块目录；key 段（词头表）在首次使用该词典时才解压，`.mdd` 索引在首次取资源时才建立。因此目录模式下加载几十部词典也只有毫秒级启动开销
+- **内存**：词头索引与记录块目录常驻，正文按需解压；未被浏览过的词典只占一个 mmap
+- **多词典**：词条 id 是词典内序号 + 1，所有接口带词典下标——`/api/d/{dict}/item/{k_id}`、`/api/d/{dict}/lookup/{word}`、`/api/d/{dict}/res/{path}`；WebSocket 请求体增加 `dict` 字段。`/api/parser` 返回 `{dicts:[{id,name,count,path}]}`
 - **编码**：按头部 `Encoding` 用 `encoding_rs` 解码（UTF-8 / GBK / Big5 / Shift_JIS …），UTF-16 走单独分支
-- **重定向**：`@@@LINK=目标词头` 在请求时解析（最多 16 跳，带环检测）
-- **资源**：`.mdd` 同样只建索引，按需读取压缩块；`/api/res/{path}` 提供资源，词条页用 `<base>` 把相对路径指向该路由，根绝对路径由兜底路由处理
+- **重定向**：`@@@LINK=目标词头` 在请求时解析（最多 16 跳，带环检测），只在本词典内跳转
+- **资源**：`.mdd` 按需读取压缩块；词条页用 `<base href="{base}/api/d/{dict}/res/">` 把相对路径固定到所属词典。根绝对路径（`/img.png`）不带词典信息，兜底路由先看请求的 `Referer`（`/api/d/{n}/...`）再按加载顺序找第一个命中
 - **挂载**：所有路由通过 `web::scope(--base)` 挂载，页面内生成的链接与路由前缀一致；裸 `/` 302 到前缀
 
 ## 性能（build 实测：Debian 13，4 vCPU，8 GB）
@@ -70,6 +86,8 @@ prev <dictionary.mdx> [--port N] [--base PATH]
 | Wiktionary EN 2021（CC BY-SA） | 977 956 | 0.45 s | 141.3 MB | 0.3 ms | 3.6 ms |
 
 常驻内存的主体是词头索引；正文按需解压，不随词典体积线性占用。改造前会把全部正文解压进内存，数 GB 的词典无法加载。
+
+> 上表是“打开即建索引”版本的测量值。现在索引推迟到该词典首次使用（打开词条列表或搜索）时构建，进程启动本身是毫秒级；单词典的首屏时间与上表启动列大致相当，多词典则只付被浏览那一部的代价。
 
 ## 内存实测（build，2000 次取词 + 120 次搜索）
 
@@ -103,14 +121,29 @@ cargo zigbuild --release --target x86_64-pc-windows-gnu
 - `Encrypted=1/3`（需要用户识别码）的词典拒绝加载；对应的 `.mdd` 会被跳过
 - 记录块没有缓存，同一页大量图片会重复解压所在块（实测 95 张图仍为秒开）
 - 词条页的 `<base>` 会改变相对链接语义，`#锚点` 已单独拦截处理；相对路径资源全部走 `.mdd`，缺失时 404
+- 根绝对路径资源在多词典下可能有歧义：先按 `Referer` 找所属词典，找不到再按加载顺序取第一个命中；两部词典有同名资源时可能显示错图（相对路径不受影响）
+- 首次在某部词典里搜索或打开词条会构建它的词头索引，百万级词条约 0.4 s，期间状态栏显示“正在读取索引…”
+- `@@@LINK=` 只在本词典内跳转，不跨词典
+- 排序方向是全局设置，不按词典分别记忆
 - 超大词典的索引常驻内存：百万级词条约 130–150 MB，随词头数量线性增长
+
+## 测试
+
+```sh
+python3 tests/smoke.py target/release/prev /path/to/sample.mdx
+# ok: 2 dictionaries, HTTP and WS contract verified
+```
+
+脚本用同一份词典的两个副本加一个截断文件启动 prev，检查词典列表、每部词条的 `<base>`、lookup、未知词典 404、WebSocket 的 `dict` 路由与 `redirect` 广播、以及损坏文件被跳过。
 
 ## 目录
 
 ```
 src/main.rs             解析器 + HTTP/WebSocket 服务
-src/static/index.html   外壳：左栏词表 + 右侧词条 iframe
-src/static/utils.js     前端逻辑：分页、排序、首字跳转、快捷键
+src/static/index.html   外壳：左栏词表 + 词典选择浮层 + 右侧词条 iframe
+src/static/utils.js     前端逻辑：分页、排序、首字跳转、词典切换、快捷键
 src/static/site.css     外壳样式
 src/static/item.html    词条模板（通用排版 + 资源 base）
+tests/smoke.py          HTTP/WS 冒烟测试
+docs/plans/             设计与实施计划
 ```
