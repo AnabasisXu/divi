@@ -151,6 +151,21 @@ cargo zigbuild --release --target x86_64-pc-windows-gnu
 
 ## 测试
 
+完整功能测试在 `tools/prevtest.py`（单文件 CLI，非 UI 部分只用标准库）：
+
+```sh
+# 从 cloud 拉官方夹具与真实词典到 ~/divi-corpus
+python3 tools/prevtest.py corpus --host cloud --dest ~/divi-corpus --large
+
+# 功能、契约、热重载、多词典；--suite perf 加性能，--suite ui 加浏览器
+python3 tools/prevtest.py run --binary target/release/prev --corpus ~/divi-corpus
+python3 tools/prevtest.py run --suite ui --artifacts ./artifacts
+```
+
+覆盖官方 10 个 MDX 夹具（编码、UTF-16、v1.2、LZO、compact）、CLI 参数、HTTP 路由、`/api/parser` 契约、WebSocket 分页与广播、`.mdd` 资源、磁盘 CSS 覆盖、热重载、多词典隔离，以及键盘焦点与词典切换的 Playwright 工作流。用法与分组见 `tools/README.md`。
+
+旧的 `tests/smoke.py` 保留作最小冒烟：
+
 ```sh
 python3 tests/smoke.py target/release/prev /path/to/sample.mdx
 # ok: 2 dictionaries, HTTP and WS contract verified

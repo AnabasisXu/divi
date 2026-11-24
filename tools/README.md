@@ -1,0 +1,74 @@
+# prevtest — prev 的功能测试
+
+单文件 Python CLI，只用标准库即可跑语料准备与全部非浏览器测试；UI 部分用 Playwright。
+
+## 准备语料
+
+```sh
+python3 tools/prevtest.py corpus --host cloud --dest ~/divi-corpus --large
+```
+
+从 `cloud:/data/dicts` 拉两类数据：
+
+- `mdx测试文件/*.zip`：官方边界夹具（basic、big5、gbk、utf16、utf16nonbmp、halfwidth、version12、version12utf16、lzo1x、compact），解包到 `fixtures/<name>/`
+- 真实词典：`machine-translate`（872 词条）、`英语用法问答`（.mdx + .mdd）、`--large` 时加 `bigdict`（79 MB）
+
+语料只落在 `--dest`，不进仓库。临时夹具（截断文件、随机字节、多词典、热重载目录）每次运行现生成。
+
+## 跑测试
+
+```sh
+# 默认：cli,parse,http,ws,reload,multi
+python3 tools/prevtest.py run --binary target/release/prev --corpus ~/divi-corpus
+
+# 只跑一组，或按 id 过滤
+python3 tools/prevtest.py run --suite http --filter 'resource|mdd'
+python3 tools/prevtest.py run --suite cli,parse --json out.json --junit out.xml
+
+# 含性能（需要 bigdict）
+python3 tools/prevtest.py run --suite perf --corpus ~/divi-corpus
+
+# UI：需要 playwright + Chromium
+python3 tools/prevtest.py run --suite ui --artifacts ./artifacts
+```
+
+`--suite all` 会依次跑功能、perf、ui。`list` 列出全部 id。
+
+退出码：0 全部通过，1 有失败，2 参数或环境错误。UI 在缺 Playwright 时记为 skip；`--require-ui` 把它变成失败。
+
+## 测试分组
+
+| suite | 覆盖 |
+|---|---|
+| cli | `--version`/`--help`、参数错误、端口占用、目录递归、去重、base 规范化、环境变量、损坏词典跳过 |
+| parse | 官方 10 个夹具：编码（GBK/Big5/UTF-16/非 BMP）、v1.2、compact、LZO、UTF-16 正文 |
+| http | 路由、`/api/parser` 契约、条目边界、lookup、`.mdd` 资源、磁盘 CSS 覆盖、Referer 兜底、路径穿越 |
+| ws | 分页、倒序、load_text、random、initials、jump、错误、redirect 广播、Origin 校验 |
+| reload | 保存 CSS/JS 触发 reload，写 txt 不触发 |
+| multi | 词典隔离、资源基址、同一资源名各自解析 |
+| perf | 启动、索引、RSS、200 次 lookup 的 p50/p95 |
+| ui | 焦点、过滤高亮、键盘选词、F5、Ctrl+L/R/P、词典切换、Alt+1、历史、拖动分栏、热重载；每步截图 |
+
+## 在 build 上运行
+
+```sh
+# 沙箱内
+cd ~/prev && cargo build --release --locked
+python3 tools/prevtest.py corpus --host cloud --dest ~/divi-corpus --large
+~/prev-venv/bin/python tools/prevtest.py run --suite all \
+  --binary target/release/prev --corpus ~/divi-corpus \
+  --workdir ~/prev-work --artifacts ~/prev-artifacts
+```
+
+Playwright 走系统 Chromium（`/usr/bin/chromium`），可用 `PREV_CHROMIUM` 覆盖；不需要 `playwright install`。
+
+产物：`artifacts/ui/*.png` 每步截图，失败时另存 `*-failed.png` 和 `*-failed.html`；`--json` / `--junit` 给 CI 用。
+
+## 已知失败（2026-11-24）
+
+这些是测试抓到的真实缺陷，不是脚本问题：
+
+- `parse.version12`、`parse.version12utf16`：v1.2 容器报 `record block table lies outside the file`
+- `parse.utf16_entry_text`：UTF-16 词典正文按 UTF-8 解码，出现 NUL 与 U+FFFD
+- `http.fallback_disk_referer`：根绝对路径的磁盘 CSS 返回 404（`.mdd` 路径正常）
+- `cli.env_base`：README 说 `PREVIEW_BASE` 覆盖 `--base`，实现里 `--base` 胜出
