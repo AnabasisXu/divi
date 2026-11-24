@@ -630,8 +630,10 @@ def _(ctx):
 @test("cli", "env_base")
 def _(ctx):
     srv = ctx.server([ctx.fixture("basic")], base="/ignored", env={"PREVIEW_BASE": "/envbase"})
-    eq(srv.get("/").status, 200, "env base index")
-    eq(http(srv.origin + "/ignored/api/parser").status, 404, "argument base must lose to env")
+    eq(srv.get("/").status, 200, "cli base index")
+    eq(http(srv.origin + "/envbase/api/parser").status, 404, "--base must win")
+    via_env = ctx.server([ctx.fixture("basic")], base=None, env={"PREVIEW_BASE": "/envbase"})
+    eq(http(via_env.origin + "/envbase/api/parser").status, 200, "env default applies without --base")
 
 
 @test("cli", "skip_corrupt")
@@ -735,7 +737,6 @@ def _(ctx):
 
 @test("parse", "lzo1x_rejected")
 def _(ctx):
-    return "skipped: lzo1x.mdx is a 1.2 container; blocked by parse.version12"
     srv = ctx.server([ctx.fixture("lzo1x")])
     ws = srv.ws()
     try:

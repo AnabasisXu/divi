@@ -224,6 +224,16 @@ struct Mdx {
 }
 
 impl Mdx {
+    /// v1 key-info sizes exclude the NUL terminator; v2 sizes exclude it too but
+    /// store one extra code unit after the text.
+    fn term(&self) -> usize {
+        if self.layout.version2 {
+            1
+        } else {
+            0
+        }
+    }
+
     fn decompress(&self, b: &RecordBlock) -> io::Result<Vec<u8>> {
         let end = b
             .offset
@@ -311,9 +321,9 @@ impl Mdx {
                 s
             };
             i += if self.layout.is_utf16 {
-                (head_size + 1) * 2
+                (head_size + self.term()) * 2
             } else {
-                head_size + 1
+                head_size + self.term()
             };
             let tail_size = if self.layout.version2 {
                 let s = be_u16_at(&kb_info, i)?;
@@ -325,9 +335,9 @@ impl Mdx {
                 s
             };
             i += if self.layout.is_utf16 {
-                (tail_size + 1) * 2
+                (tail_size + self.term()) * 2
             } else {
-                tail_size + 1
+                tail_size + self.term()
             };
             let comp = read_num(&kb_info, &mut i, width)? as usize;
             let _decomp = read_num(&kb_info, &mut i, width)?;
@@ -414,7 +424,11 @@ impl Mdx {
         let raw = self
             .raw(*start as usize, *end as usize)
             .map_err(|e| format!("entry {idx}: {e}"))?;
-        let text = decode(&raw, self.codec);
+        let text = if self.layout.is_utf16 {
+            utf16le(&raw)
+        } else {
+            decode(&raw, self.codec)
+        };
         Ok(Some(text.trim_end_matches('\0').to_string()))
     }
 
@@ -486,8 +500,9 @@ fn open(path: &Path) -> io::Result<Mdx> {
     }
 
     let mut p = 4 + hlen;
-    if version >= 2.0 {
-        p += 4; // adler32 of the header text
+    // Both 1.2 and 2.0 containers carry an adler32 of the header text here.
+    if version >= 1.2 {
+        p += 4;
     }
 
     // --- key section
@@ -681,7 +696,7 @@ fn load_mdd(path: &Path) -> io::Result<Mdd> {
         ));
     }
 
-    if version >= 2.0 {
+    if version >= 1.2 {
         read_exact_at(&mut f, 4)?; // adler32 of the header text
     }
     let num_key_blocks = read_fnum(&mut f, width)?;
@@ -1301,6 +1316,10 @@ fn serve_resource(dict: &Dict, rel: &str) -> HttpResponse {
 
 /// Only CSS/JS are taken from disk; anything else keeps coming from the .mdd.
 fn serve_disk_resource(dict: &Dict, rel: &str) -> Option<HttpResponse> {
+    let rel = rel.trim_start_matches(['/', '\\']);
+    if rel.is_empty() {
+        return None;
+    }
     let ext = Path::new(rel).extension()?.to_str()?.to_ascii_lowercase();
     if ext != "css" && ext != "js" {
         return None;
@@ -1587,7 +1606,7 @@ fn help() -> ! {
          \x20 -h, --help    show this help\n\
          \x20 -V, --version print the version\n\
          \n\
-         env: PREVIEW_BASE overrides --base"
+         env: PREVIEW_BASE is the default when --base is absent"
     );
     std::process::exit(0);
 }

@@ -48,7 +48,7 @@ prev <path>... [--port N] [--base PATH]
 
 - `--base ""` 表示挂在站点根路径（`http://127.0.0.1:3030/`）
 - 前缀可以是 `mdx-preview`、`/mdx-preview/` 等写法，自动规范化
-- 环境变量 `PREVIEW_BASE` 可覆盖 `--base`
+- 环境变量 `PREVIEW_BASE` 提供默认值，`--base` 覆盖它
 - 目录递归不跟随符号链接目录；同一文件重复给出只加载一次；解析失败的词典跳过并打印原因
 
 ## 界面与快捷键
