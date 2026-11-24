@@ -92,6 +92,21 @@ fn unzlib(data: &[u8]) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// One record/key block: 8-byte header, then plain or zlib-compressed bytes.
+fn block_body(buf: &[u8]) -> io::Result<Vec<u8>> {
+    if buf.len() < 8 {
+        return Err(truncated());
+    }
+    match le_u32(buf, 0) {
+        0 => Ok(buf[8..].to_vec()),
+        2 => unzlib(&buf[8..]),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LZO compression is not supported",
+        )),
+    }
+}
+
 /// MDict `Encrypted=2` obfuscates the key block info with a rolling XOR whose
 /// key is derived from the block's adler32 field. Reverse-engineered scheme;
 /// see readmdict's `_mdx_decrypt`.
@@ -241,20 +256,7 @@ impl Mdx {
             .filter(|e| *e <= self.map.len())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "record block outside file"))?;
         let buf = &self.map[b.offset..end];
-        if buf.len() < 8 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "truncated record block",
-            ));
-        }
-        match le_u32(buf, 0) {
-            0 => Ok(buf[8..].to_vec()),
-            2 => unzlib(&buf[8..]),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "LZO compression is not supported",
-            )),
-        }
+        block_body(buf)
     }
 
     fn raw(&self, start: usize, end: usize) -> io::Result<Vec<u8>> {
@@ -462,6 +464,86 @@ impl Mdx {
             .and_then(|i| index.words.get(i))
             .map(String::as_str))
     }
+
+    /// Header-declared entry count until the key index exists, then the real one.
+    fn count(&self) -> usize {
+        match self.index.get() {
+            Some(Ok(index)) => index.words.len(),
+            _ => self.num_entries as usize,
+        }
+    }
+
+    fn find(&self, word: &str) -> Option<u32> {
+        let index = self.index().ok()?;
+        index.find(word).map(|i| i as u32 + 1)
+    }
+
+    fn suggest_page(
+        &self,
+        q: &str,
+        offset: usize,
+        limit: usize,
+        desc: bool,
+    ) -> Result<(Vec<(String, u32)>, bool), String> {
+        let index = self.index()?;
+        let q = q.to_lowercase();
+        let (items, has_more) = if desc {
+            self.page(index, (0..index.words.len()).rev(), &q, offset, limit)
+        } else {
+            self.page(index, 0..index.words.len(), &q, offset, limit)
+        };
+        Ok((items, has_more))
+    }
+
+    fn page(
+        &self,
+        index: &KeyIndex,
+        idxs: impl Iterator<Item = usize>,
+        q: &str,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<(String, u32)>, bool) {
+        let mut items = Vec::with_capacity(limit);
+        let mut skipped = 0;
+        let mut has_more = false;
+        for i in idxs {
+            if !q.is_empty() && !index.lower[i].contains(q) {
+                continue;
+            }
+            if skipped < offset {
+                skipped += 1;
+                continue;
+            }
+            if items.len() < limit {
+                items.push((index.words[i].clone(), (i + 1) as u32));
+            } else {
+                has_more = true;
+                break;
+            }
+        }
+        (items, has_more)
+    }
+
+    /// Jump bar anchors at exactly `requested` evenly spaced positions: the
+    /// first is entry 0, the last is the final entry, the rest are equidistant.
+    fn anchors(&self, requested: usize) -> Result<Vec<(String, usize)>, String> {
+        let words = &self.index()?.words;
+        let n = words.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let count = requested.clamp(2, 64).min(n);
+        let mut out = Vec::with_capacity(count);
+        for at in anchor_positions(n, count) {
+            let label = words[at]
+                .chars()
+                .next()
+                .map(String::from)
+                .unwrap_or_default();
+            out.push((label, at));
+        }
+        Ok(out)
+    }
 }
 
 /// Open an .mdx container: header and record-block table only. The key section
@@ -613,17 +695,7 @@ impl Mdd {
         f.seek(SeekFrom::Start(b.offset))?;
         let mut buf = vec![0u8; b.comp];
         f.read_exact(&mut buf)?;
-        if buf.len() < 8 {
-            return Err(truncated());
-        }
-        match le_u32(&buf, 0) {
-            0 => Ok(buf[8..].to_vec()),
-            2 => unzlib(&buf[8..]),
-            _ => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "LZO compression is not supported",
-            )),
-        }
+        block_body(&buf)
     }
 
     fn read(&self, start: usize, end: usize) -> io::Result<Vec<u8>> {
@@ -915,6 +987,20 @@ struct Dict {
     resources: OnceLock<Resources>,
 }
 
+/// One resource body plus the headers the HTTP layer should send.
+struct ResourceBody {
+    bytes: Vec<u8>,
+    mime: &'static str,
+    cache: &'static str,
+}
+
+/// Result of resolving `/api/d/N/res/<rel>`: a body, a miss, or a read failure.
+enum ResourceLookup {
+    Found(ResourceBody),
+    Missing,
+    Failed(String),
+}
+
 impl Dict {
     fn new(id: usize, path: PathBuf, mdx: Mdx) -> Dict {
         let name = path
@@ -930,95 +1016,53 @@ impl Dict {
         }
     }
 
-    /// Header-declared entry count; once the key index exists, the real count.
-    fn count(&self) -> usize {
-        match self.mdx.index.get() {
-            Some(Ok(index)) => index.words.len(),
-            _ => self.mdx.num_entries as usize,
-        }
-    }
-
-    fn index(&self) -> Result<&KeyIndex, String> {
-        self.mdx.index()
-    }
-
-    fn page(
-        &self,
-        index: &KeyIndex,
-        idxs: impl Iterator<Item = usize>,
-        q: &str,
-        offset: usize,
-        limit: usize,
-    ) -> (Vec<(String, u32)>, bool) {
-        let mut items = Vec::with_capacity(limit);
-        let mut skipped = 0;
-        let mut has_more = false;
-        for i in idxs {
-            if !q.is_empty() && !index.lower[i].contains(q) {
-                continue;
-            }
-            if skipped < offset {
-                skipped += 1;
-                continue;
-            }
-            if items.len() < limit {
-                items.push((index.words[i].clone(), (i + 1) as u32));
-            } else {
-                has_more = true;
-                break;
-            }
-        }
-        (items, has_more)
-    }
-
-    fn suggest_page(
-        &self,
-        q: &str,
-        offset: usize,
-        limit: usize,
-        desc: bool,
-    ) -> Result<(Vec<(String, u32)>, bool), String> {
-        let index = self.index()?;
-        let q = q.to_lowercase();
-        let (items, has_more) = if desc {
-            self.page(index, (0..index.words.len()).rev(), &q, offset, limit)
-        } else {
-            self.page(index, 0..index.words.len(), &q, offset, limit)
-        };
-        Ok((items, has_more))
-    }
-
-    fn word(&self, id: u32) -> Result<Option<&str>, String> {
-        self.mdx.word(id)
-    }
-
-    fn text(&self, id: u32) -> Result<Option<String>, String> {
-        self.mdx.text(id)
-    }
-
-    /// Jump bar anchors at exactly `requested` evenly spaced positions: the
-    /// first is entry 0, the last is the final entry, the rest are equidistant.
-    fn anchors(&self, requested: usize) -> Result<Vec<(String, usize)>, String> {
-        let words = &self.index()?.words;
-        let n = words.len();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let count = requested.clamp(2, 64).min(n);
-        let mut out = Vec::with_capacity(count);
-        for at in anchor_positions(n, count) {
-            let label = words[at]
-                .chars()
-                .next()
-                .map(String::from)
-                .unwrap_or_default();
-            out.push((label, at));
-        }
-        Ok(out)
-    }
-
     fn resources(&self) -> &Resources {
         self.resources.get_or_init(|| load_resources(&self.path))
+    }
+
+    /// Resolve a resource path once: normalize, prefer a disk CSS/JS override,
+    /// then fall back to the .mdd archives.
+    fn resource(&self, rel: &str) -> ResourceLookup {
+        let rel = rel.trim_start_matches(['/', '\\']);
+        if rel.is_empty() || rel.contains("..") {
+            return ResourceLookup::Missing;
+        }
+        if let Some(body) = self.disk_resource(rel) {
+            return ResourceLookup::Found(body);
+        }
+        let key = norm_res(rel);
+        let resources = self.resources();
+        let Some(res) = resources.map.get(&key) else {
+            return ResourceLookup::Missing;
+        };
+        match resources.mdds[res.mdd].read(res.start, res.end) {
+            Ok(bytes) => ResourceLookup::Found(ResourceBody {
+                bytes,
+                mime: mime_of(&key),
+                cache: "public, max-age=3600",
+            }),
+            Err(e) => ResourceLookup::Failed(format!("READ_ERROR: {e}")),
+        }
+    }
+
+    /// Only CSS/JS are taken from disk; anything else keeps coming from the .mdd.
+    fn disk_resource(&self, rel: &str) -> Option<ResourceBody> {
+        let ext = Path::new(rel).extension()?.to_str()?.to_ascii_lowercase();
+        if ext != "css" && ext != "js" {
+            return None;
+        }
+        let dir = self.path.parent()?;
+        let root = fs::canonicalize(dir).ok()?;
+        let file = fs::canonicalize(dir.join(rel)).ok()?;
+        if !file.starts_with(&root) {
+            return None;
+        }
+        let bytes = fs::read(&file).ok()?;
+        Some(ResourceBody {
+            bytes,
+            mime: mime_of(rel),
+            cache: "no-store",
+        })
     }
 }
 
@@ -1072,7 +1116,6 @@ fn routes(cfg: &mut web::ServiceConfig) {
         .service(parser)
         .service(item)
         .service(lookup)
-        .service(static_file)
         .service(res_file)
         .service(dist)
         .service(favicon)
@@ -1219,8 +1262,7 @@ fn entry_id(dict: &Dict, word: &str) -> Option<u32> {
     if word.is_empty() {
         return None;
     }
-    let index = dict.index().ok()?;
-    index.find(word).map(|idx| idx as u32 + 1)
+    dict.mdx.find(word)
 }
 
 fn unknown_dict() -> HttpResponse {
@@ -1240,7 +1282,7 @@ async fn parser(state: web::Data<AppState>) -> impl Responder {
             json!({
                 "id": d.id,
                 "name": d.name,
-                "count": d.count(),
+                "count": d.mdx.count(),
                 "path": d.path.to_string_lossy(),
             })
         })
@@ -1254,9 +1296,9 @@ async fn item(path: web::Path<(usize, u32)>, state: web::Data<AppState>) -> impl
     let Some(dict) = state.dicts.get(d) else {
         return unknown_dict();
     };
-    match dict.text(k_id) {
+    match dict.mdx.text(k_id) {
         Ok(Some(text)) => {
-            let title = dict.word(k_id).ok().flatten().unwrap_or("");
+            let title = dict.mdx.word(k_id).ok().flatten().unwrap_or("");
             HttpResponse::Ok()
                 .content_type("text/html; charset=utf-8")
                 .insert_header(("Cache-Control", "no-store"))
@@ -1273,70 +1315,21 @@ async fn lookup(path: web::Path<(usize, String)>, state: web::Data<AppState>) ->
     let Some(dict) = state.dicts.get(d) else {
         return unknown_dict();
     };
-    match dict.suggest_page(&word, 0, 20, false) {
+    match dict.mdx.suggest_page(&word, 0, 20, false) {
         Ok((hits, has_more)) => HttpResponse::Ok().json(json!({"items": hits, "has_more": has_more})),
         Err(e) => index_error(e),
     }
 }
 
-#[get("/api/static/{path:.*}")]
-async fn static_file(path: web::Path<String>) -> impl Responder {
-    let rel = path.into_inner();
-    if rel.contains("..") {
-        return HttpResponse::BadRequest().body("INVALID_PATH");
-    }
-    match fs::read(format!("static/{rel}")) {
-        Ok(bytes) => HttpResponse::Ok().content_type(mime_of(&rel)).body(bytes),
-        Err(_) => HttpResponse::NotFound().body("NOT_FOUND"),
-    }
-}
-
 fn serve_resource(dict: &Dict, rel: &str) -> HttpResponse {
-    if rel.is_empty() || rel.contains("..") {
-        return HttpResponse::NotFound().body("NOT_FOUND");
+    match dict.resource(rel) {
+        ResourceLookup::Found(body) => HttpResponse::Ok()
+            .content_type(body.mime)
+            .insert_header(("Cache-Control", body.cache))
+            .body(body.bytes),
+        ResourceLookup::Missing => HttpResponse::NotFound().body("NOT_FOUND"),
+        ResourceLookup::Failed(e) => HttpResponse::InternalServerError().body(e),
     }
-    // A real file next to the dictionary shadows the .mdd copy, so stylesheets
-    // can be edited in place; it is never cached because it changes on save.
-    if let Some(resp) = serve_disk_resource(dict, rel) {
-        return resp;
-    }
-    let key = norm_res(rel);
-    let resources = dict.resources();
-    let Some(res) = resources.map.get(&key) else {
-        return HttpResponse::NotFound().body("NOT_FOUND");
-    };
-    match resources.mdds[res.mdd].read(res.start, res.end) {
-        Ok(bytes) => HttpResponse::Ok()
-            .content_type(mime_of(&key))
-            .insert_header(("Cache-Control", "public, max-age=3600"))
-            .body(bytes),
-        Err(e) => HttpResponse::InternalServerError().body(format!("READ_ERROR: {e}")),
-    }
-}
-
-/// Only CSS/JS are taken from disk; anything else keeps coming from the .mdd.
-fn serve_disk_resource(dict: &Dict, rel: &str) -> Option<HttpResponse> {
-    let rel = rel.trim_start_matches(['/', '\\']);
-    if rel.is_empty() {
-        return None;
-    }
-    let ext = Path::new(rel).extension()?.to_str()?.to_ascii_lowercase();
-    if ext != "css" && ext != "js" {
-        return None;
-    }
-    let dir = dict.path.parent()?;
-    let root = fs::canonicalize(dir).ok()?;
-    let file = fs::canonicalize(dir.join(rel)).ok()?;
-    if !file.starts_with(&root) {
-        return None;
-    }
-    let bytes = fs::read(&file).ok()?;
-    Some(
-        HttpResponse::Ok()
-            .content_type(mime_of(rel))
-            .insert_header(("Cache-Control", "no-store"))
-            .body(bytes),
-    )
 }
 
 #[get("/api/d/{dict}/res/{path:.*}")]
@@ -1548,7 +1541,7 @@ fn rpc_reply(
             let q = params.get(0).and_then(|p| p.as_str()).unwrap_or("");
             let offset = params.get(1).and_then(|p| p.as_u64()).unwrap_or(0) as usize;
             let desc = params.get(2).and_then(|p| p.as_bool()).unwrap_or(false);
-            let (hits, has_more) = dict.suggest_page(q, offset, 20, desc)?;
+            let (hits, has_more) = dict.mdx.suggest_page(q, offset, 20, desc)?;
             let items: Vec<[Value; 2]> = hits
                 .into_iter()
                 .map(|(w, k)| [json!(w), json!(k)])
@@ -1557,10 +1550,10 @@ fn rpc_reply(
         }
         "load_text" => {
             let k = params.get(0).and_then(|p| p.as_u64()).unwrap_or(0) as u32;
-            Ok(ok(json!(dict.text(k)?.unwrap_or_default())))
+            Ok(ok(json!(dict.mdx.text(k)?.unwrap_or_default())))
         }
         "random" => {
-            let index = dict.index()?;
+            let index = dict.mdx.index()?;
             let i = rand_index(index.words.len());
             Ok(ok(json!({
                 "word": index.words[i],
@@ -1569,12 +1562,12 @@ fn rpc_reply(
         }
         "initials" => {
             let count = params.get(0).and_then(|p| p.as_u64()).unwrap_or(64) as usize;
-            Ok(ok(json!(dict.anchors(count)?)))
+            Ok(ok(json!(dict.mdx.anchors(count)?)))
         }
         "jump" => {
             let at = params.get(0).and_then(|p| p.as_u64()).unwrap_or(0) as usize;
             let desc = params.get(1).and_then(|p| p.as_bool()).unwrap_or(false);
-            let n = dict.index()?.words.len();
+            let n = dict.mdx.index()?.words.len();
             let at = at.min(n.saturating_sub(1));
             let offset = if desc {
                 n.saturating_sub(1).saturating_sub(at)
@@ -1765,17 +1758,17 @@ async fn main() -> std::io::Result<()> {
         eprintln!("prev: no readable dictionaries");
         std::process::exit(1);
     }
-    if dicts.iter().all(|d| d.count() == 0) {
+    if dicts.iter().all(|d| d.mdx.count() == 0) {
         eprintln!("prev: no entries in {}", inputs.join(", "));
         std::process::exit(1);
     }
     let _ = BASE.set(base.clone());
 
-    let total: usize = dicts.iter().map(|d| d.count()).sum();
+    let total: usize = dicts.iter().map(|d| d.mdx.count()).sum();
     if dicts.len() == 1 {
         println!(
             "prev: {} headwords from {}",
-            dicts[0].count(),
+            dicts[0].mdx.count(),
             dicts[0].path.display()
         );
     } else {

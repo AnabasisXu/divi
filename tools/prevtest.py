@@ -824,7 +824,7 @@ def _(ctx):
     for path in ["/api/d/0/res/../README.md", "/api/d/0/res/..%2F..%2Fetc%2Fpasswd"]:
         status = srv.get(path).status
         check(status in (400, 404), f"traversal {path} -> {status}")
-    eq(srv.get("/api/static/../Cargo.toml").status, 400, "static traversal")
+    eq(srv.get("/api/static/../Cargo.toml").status, 404, "removed static route")
     eq(srv.get("/favicon.ico").status, 204, "favicon")
     eq(srv.get("/no/such/route.png").status, 404, "unknown route")
 
