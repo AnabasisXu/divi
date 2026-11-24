@@ -64,11 +64,11 @@ Playwright 走系统 Chromium（`/usr/bin/chromium`），可用 `PREV_CHROMIUM` 
 
 产物：`artifacts/ui/*.png` 每步截图，失败时另存 `*-failed.png` 和 `*-failed.html`；`--json` / `--junit` 给 CI 用。
 
-## 已知失败（2026-11-24）
+## 回归基线（2026-11-24）
 
-这些是测试抓到的真实缺陷，不是脚本问题：
+`--suite all`：64 个用例全部通过。测试抓到并已修复的缺陷：
 
-- `parse.version12`、`parse.version12utf16`：v1.2 容器报 `record block table lies outside the file`
-- `parse.utf16_entry_text`：UTF-16 词典正文按 UTF-8 解码，出现 NUL 与 U+FFFD
-- `http.fallback_disk_referer`：根绝对路径的磁盘 CSS 返回 404（`.mdd` 路径正常）
-- `cli.env_base`：README 说 `PREVIEW_BASE` 覆盖 `--base`，实现里 `--base` 胜出
+- v1.2 容器：头部 adler32 与 key-info 长度规则此前只按 v2 处理
+- UTF-16 正文：记录曾按 UTF-8 lossy 解码
+- 根绝对路径磁盘 CSS：拼接前未去掉前导斜杠
+- `PREVIEW_BASE`：统一为 `--base` 优先，环境变量只作默认值
