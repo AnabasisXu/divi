@@ -911,16 +911,24 @@ fn mdd_candidates(p: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub(crate) struct Resource {
-    pub(crate) mdd: usize,
-    pub(crate) start: usize,
-    pub(crate) end: usize,
+struct Resource {
+    mdd: usize,
+    start: usize,
+    end: usize,
 }
 
 /// A dictionary's .mdd archives, indexed on first resource request.
 pub(crate) struct Resources {
-    pub(crate) mdds: Vec<Mdd>,
-    pub(crate) map: HashMap<String, Resource>,
+    mdds: Vec<Mdd>,
+    map: HashMap<String, Resource>,
+}
+
+impl Resources {
+    /// Resource bytes by normalized path; `None` means no archive has the key.
+    pub(crate) fn read(&self, key: &str) -> Option<io::Result<Vec<u8>>> {
+        let res = self.map.get(key)?;
+        Some(self.mdds[res.mdd].read(res.start, res.end))
+    }
 }
 
 pub(crate) fn load_resources(mdx: &Path) -> Resources {

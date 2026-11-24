@@ -109,16 +109,14 @@ impl Dict {
         }
         let key = norm_res(rel);
         let resources = self.resources();
-        let Some(res) = resources.map.get(&key) else {
-            return ResourceLookup::Missing;
-        };
-        match resources.mdds[res.mdd].read(res.start, res.end) {
-            Ok(bytes) => ResourceLookup::Found(ResourceBody {
+        match resources.read(&key) {
+            Some(Ok(bytes)) => ResourceLookup::Found(ResourceBody {
                 bytes,
                 mime: mime_of(&key),
                 cache: "public, max-age=3600",
             }),
-            Err(e) => ResourceLookup::Failed(format!("READ_ERROR: {e}")),
+            Some(Err(e)) => ResourceLookup::Failed(format!("READ_ERROR: {e}")),
+            None => ResourceLookup::Missing,
         }
     }
 
