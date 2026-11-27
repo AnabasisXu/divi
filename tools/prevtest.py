@@ -47,6 +47,7 @@ ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BIN = ROOT / "target" / "release" / "prev"
 DEFAULT_CORPUS = Path(os.environ.get("PREV_TEST_CORPUS", Path.home() / "divi-corpus"))
 DEFAULT_BASE = "/mdx-preview"
+UTILS_SOURCE = (ROOT / "src" / "static" / "utils.js").read_text()
 
 FIXTURES = [
     "basic",
@@ -488,10 +489,13 @@ def build_fixtures(ctx):
     only = mkdir("only-bad")
     (only / "junk.mdx").write_bytes(b"\x00" * 4096)
 
+    # Names must not collide with the random workdir prefix: the picker filter
+    # matches dictionary name *and* path, so a one-letter name like "b" would
+    # match every row whenever the temp directory happens to contain that letter.
     multi = mkdir("multi")
     multi.mkdir(exist_ok=True)
-    shutil.copyfile(swift, multi / "a.mdx")
-    shutil.copyfile(ctx.fixture("basic"), multi / "b.mdx")
+    shutil.copyfile(swift, multi / "alpha.mdx")
+    shutil.copyfile(ctx.fixture("basic"), multi / "beta.mdx")
 
     hot = mkdir("hot")
     shutil.copyfile(swift, hot / "hot.mdx")
@@ -773,8 +777,17 @@ def _(ctx):
     eq(css.headers.get("content-type"), "text/css; charset=utf-8", "css type")
     js = srv.get("/dist/utils.js")
     eq(js.status, 200, "utils.js")
-    contains(js.text, "/api/", "rebased api path")
+    # The asset is served verbatim and builds URLs from PREVIEW_MOUNT, so it
+    # must not be rewritten server-side whichever prefix is in use.
+    eq(js.text, UTILS_SOURCE, "utils.js served verbatim")
+    contains(index.text, 'href="dist/site.css"', "relative stylesheet")
+    contains(index.text, 'window.PREVIEW_MOUNT = "/mdx-preview"', "mount injected")
     eq(srv.get("/dist/nope.js").status, 404, "unknown dist asset")
+    # The scope covers `/mdx-preview/...` only; the bare prefix redirects instead
+    # of 404 so a pasted URL without the trailing slash still works.
+    bare = http(srv.origin + "/mdx-preview")
+    eq(bare.status, 302, "bare prefix redirect")
+    eq(bare.headers["location"], "/mdx-preview/", "bare prefix location")
 
 
 @test("http", "parser_contract")
@@ -1215,7 +1228,7 @@ def run_ui(ctx, args):
                 page.keyboard.press("Control+p")
                 page.wait_for_timeout(200)
                 check(page.evaluate("!document.getElementById('dict-pop').hidden"), "picker not open")
-                page.fill("#dict-filter", "b")
+                page.fill("#dict-filter", "beta")
                 page.wait_for_timeout(100)
                 eq(page.locator("#dict-list .dict-row").count(), 1, "picker filter")
                 page.keyboard.press("Enter")
