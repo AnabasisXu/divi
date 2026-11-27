@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
 
 const INDEX_HTML: &str = include_str!("static/index.html");
@@ -30,13 +30,13 @@ static BASE: OnceLock<String> = OnceLock::new();
 fn base() -> &'static str {
     BASE.get().map(String::as_str).unwrap_or("")
 }
-fn rebase(text: &str) -> String {
-    let b = base();
-    if b.is_empty() {
-        return text.to_string();
-    }
-    text.replace("/dist/", &format!("{b}/dist/"))
-        .replace("/api/", &format!("{b}/api/"))
+/// The one place that defines the dictionary-scoped URL shape. `dict_base`
+/// builds `{base}/api/d/{id}/{kind}/` and `dict_from_referer` reads the same
+/// segment back, so the two cannot drift apart.
+const DICT_SEGMENT: &str = "/api/d/";
+
+fn dict_base(base: &str, id: usize, kind: &str) -> String {
+    format!("{base}{DICT_SEGMENT}{id}/{kind}/")
 }
 
 /// Accept both `/mdx-preview` and `mdx-preview/`; `/` and `""` mean site root.
@@ -120,10 +120,10 @@ impl Dict {
         }
     }
 
-    /// Only CSS/JS are taken from disk; anything else keeps coming from the .mdd.
+    /// Only hot-reloadable files are taken from disk; anything else keeps
+    /// coming from the .mdd.
     fn disk_resource(&self, rel: &str) -> Option<ResourceBody> {
-        let ext = Path::new(rel).extension()?.to_str()?.to_ascii_lowercase();
-        if ext != "css" && ext != "js" {
+        if !is_hot_reloadable(Path::new(rel)) {
             return None;
         }
         let dir = self.path.parent()?;
@@ -141,6 +141,21 @@ impl Dict {
     }
 }
 
+/// Headwords per `suggest_words` page; the client pages by this step.
+const PAGE_SIZE: usize = 20;
+
+/// Extensions whose edits take effect without a restart: they are served from
+/// disk when present and their save triggers a reload broadcast. One list, so
+/// the server and the watcher cannot disagree about what is hot.
+const HOT_EXTENSIONS: [&str; 2] = ["css", "js"];
+
+fn is_hot_reloadable(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| HOT_EXTENSIONS.iter().any(|h| e.eq_ignore_ascii_case(h)))
+        .unwrap_or(false)
+}
+
 fn rand_index(n: usize) -> usize {
     if n == 0 {
         return 0;
@@ -153,8 +168,16 @@ fn rand_index(n: usize) -> usize {
 }
 
 struct AppState {
-    dicts: Vec<Dict>,
+    /// Shared so a handler can move one dictionary onto the blocking pool while
+    /// the async worker keeps serving other requests.
+    dicts: Vec<Arc<Dict>>,
     tx: broadcast::Sender<String>,
+}
+
+/// The shell page is base-agnostic: links are relative and the mount prefix is
+/// injected once as `PREVIEW_MOUNT`, so no string rewriting of the assets.
+fn render_shell() -> String {
+    INDEX_HTML.replace("{{MOUNT}}", base())
 }
 
 #[get("/")]
@@ -162,7 +185,7 @@ async fn index_page() -> impl Responder {
     HttpResponse::Ok()
         .content_type("text/html; charset=utf-8")
         .insert_header(("Cache-Control", "no-store"))
-        .body(rebase(INDEX_HTML))
+        .body(render_shell())
 }
 
 /// The app always lives under `base`; a bare `/` only redirects there.
@@ -185,14 +208,26 @@ fn routes(cfg: &mut web::ServiceConfig) {
 }
 
 fn root(cfg: &mut web::ServiceConfig) {
-    if !base().is_empty() {
-        cfg.service(root_redirect);
+    let b = base();
+    if b.is_empty() {
+        return;
     }
+    cfg.service(root_redirect);
+    // The scope covers `{base}/…` only, so `{base}` itself would 404. Send the
+    // bare prefix to its trailing-slash form instead of failing.
+    cfg.route(b, web::get().to(base_redirect));
+}
+
+/// Redirect `{base}` to `{base}/`, the form every relative link resolves from.
+async fn base_redirect() -> impl Responder {
+    HttpResponse::Found()
+        .insert_header(("Location", format!("{}/", base())))
+        .finish()
 }
 
 fn render_item(dict: &Dict, title: &str, body_html: &str) -> String {
-    let res_base = format!("{}/api/d/{}/res/", base(), dict.id);
-    let item_base = format!("{}/api/d/{}/item/", base(), dict.id);
+    let res_base = dict_base(base(), dict.id, "res");
+    let item_base = dict_base(base(), dict.id, "item");
     let body = rewrite_links(dict, &item_base, &res_base, body_html);
     ITEM_HTML
         .replace("{res}", &res_base)
@@ -352,34 +387,49 @@ async fn parser(state: web::Data<AppState>) -> impl Responder {
     HttpResponse::Ok().json(json!({"dicts": dicts}))
 }
 
+/// Rendering an entry can build that dictionary's key index (headword title,
+/// `@@@LINK` resolution, `entry://` rewriting), which takes hundreds of
+/// milliseconds on a million-headword file. Run it on the blocking pool so the
+/// async worker stays free for other requests.
 #[get("/api/d/{dict}/item/{k_id}")]
 async fn item(path: web::Path<(usize, u32)>, state: web::Data<AppState>) -> impl Responder {
     let (d, k_id) = path.into_inner();
-    let Some(dict) = state.dicts.get(d) else {
+    let Some(dict) = state.dicts.get(d).cloned() else {
         return unknown_dict();
     };
-    match dict.mdx.text(k_id) {
+    let rendered = web::block(move || match dict.mdx.text(k_id) {
         Ok(Some(text)) => {
             let title = dict.mdx.word(k_id).ok().flatten().unwrap_or("");
-            HttpResponse::Ok()
-                .content_type("text/html; charset=utf-8")
-                .insert_header(("Cache-Control", "no-store"))
-                .body(render_item(dict, title, &text))
+            Ok(Some(render_item(&dict, title, &text)))
         }
-        Ok(None) => HttpResponse::NotFound().body("404"),
-        Err(e) => index_error(e),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    })
+    .await;
+    match rendered {
+        Ok(Ok(Some(body))) => HttpResponse::Ok()
+            .content_type("text/html; charset=utf-8")
+            .insert_header(("Cache-Control", "no-store"))
+            .body(body),
+        Ok(Ok(None)) => HttpResponse::NotFound().body("404"),
+        Ok(Err(e)) => index_error(e),
+        Err(e) => index_error(e.to_string()),
     }
 }
 
 #[get("/api/d/{dict}/lookup/{word}")]
 async fn lookup(path: web::Path<(usize, String)>, state: web::Data<AppState>) -> impl Responder {
     let (d, word) = path.into_inner();
-    let Some(dict) = state.dicts.get(d) else {
+    let Some(dict) = state.dicts.get(d).cloned() else {
         return unknown_dict();
     };
-    match dict.mdx.suggest_page(&word, 0, 20, false) {
-        Ok((hits, has_more)) => HttpResponse::Ok().json(json!({"items": hits, "has_more": has_more})),
-        Err(e) => index_error(e),
+    let found = web::block(move || dict.mdx.suggest_page(&word, 0, PAGE_SIZE, false)).await;
+    match found {
+        Ok(Ok((hits, has_more))) => {
+            HttpResponse::Ok().json(json!({"items": hits, "has_more": has_more}))
+        }
+        Ok(Err(e)) => index_error(e),
+        Err(e) => index_error(e.to_string()),
     }
 }
 
@@ -440,9 +490,11 @@ async fn fallback(req: HttpRequest, state: web::Data<AppState>) -> impl Responde
     HttpResponse::NotFound().body("NOT_FOUND")
 }
 
-/// Pull the dictionary id out of `/api/d/<n>/...` in a Referer URL.
+/// Pull the dictionary id out of `{base}/api/d/<n>/...` in a Referer URL. It
+/// reads the same segment `dict_base` writes, so a change to the route shape
+/// cannot leave the two sides disagreeing.
 fn dict_from_referer(referer: &str) -> Option<usize> {
-    let at = referer.find("/api/d/")? + "/api/d/".len();
+    let at = referer.find(DICT_SEGMENT)? + DICT_SEGMENT.len();
     let digits: String = referer[at..]
         .chars()
         .take_while(|c| c.is_ascii_digit())
@@ -460,7 +512,7 @@ async fn dist(path: web::Path<String>) -> impl Responder {
         "utils.js" => HttpResponse::Ok()
             .content_type("application/javascript; charset=utf-8")
             .insert_header(("Cache-Control", "no-store"))
-            .body(rebase(UTILS_JS)),
+            .body(UTILS_JS),
         _ => HttpResponse::NotFound().body("FILE_NOT_FOUND"),
     }
 }
@@ -545,13 +597,28 @@ async fn ws(
                     let dict = req
                         .get("dict")
                         .and_then(|v| v.as_u64())
-                        .and_then(|v| state2.dicts.get(v as usize));
-                    let reply = match dict {
-                        Some(dict) => match rpc_reply(&state2, dict, id.clone(), method, &params) {
-                            Ok(v) => v,
-                            Err(e) => json!({"id": id, "result": null, "error": e}),
-                        },
-                        None => json!({"id": id, "result": null, "error": "unknown dictionary"}),
+                        .and_then(|v| state2.dicts.get(v as usize))
+                        .cloned();
+                    let method = method.to_string();
+                    // Same reason as the HTTP handlers: a method may build the
+                    // key index, so it runs on the blocking pool instead of
+                    // stalling this worker.
+                    let dispatch = {
+                        let state3 = state2.clone();
+                        async move {
+                            match dict {
+                                Some(dict) => web::block(move || {
+                                    rpc_dispatch(&state3, &dict, &method, &params)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(e.to_string())),
+                                None => Err("unknown dictionary".to_string()),
+                            }
+                        }
+                    };
+                    let reply = match dispatch.await {
+                        Ok(result) => json!({"id": id, "result": result, "error": null}),
+                        Err(e) => json!({"id": id, "result": null, "error": e}),
                     };
                     if session.clone().text(reply.to_string()).await.is_err() {
                         break;
@@ -589,64 +656,96 @@ fn origin_allowed(req: &HttpRequest) -> bool {
     !host.is_empty() && authority.eq_ignore_ascii_case(host)
 }
 
-/// One WebSocket request; errors become the reply's `error` field.
-fn rpc_reply(
+/// One WebSocket method: the name the client sends and the handler that answers
+/// it. Each handler owns a single concern, so changing paging cannot reach into
+/// entry rendering or the event broadcasts.
+type RpcHandler = fn(&AppState, &Dict, &Value) -> Result<Value, String>;
+
+const RPC_METHODS: [(&str, RpcHandler); 6] = [
+    ("suggest_words", rpc_suggest_words),
+    ("load_text", rpc_load_text),
+    ("random", rpc_random),
+    ("initials", rpc_initials),
+    ("jump", rpc_jump),
+    ("redirect", rpc_redirect),
+];
+
+/// Route a request to its handler; an unknown name is an error reply, not a
+/// panic or a silent no-op.
+fn rpc_dispatch(
     state: &AppState,
     dict: &Dict,
-    id: Value,
     method: &str,
     params: &Value,
 ) -> Result<Value, String> {
-    let ok = |result: Value| json!({"id": id.clone(), "result": result, "error": null});
-    match method {
-        "suggest_words" => {
-            let q = params.get(0).and_then(|p| p.as_str()).unwrap_or("");
-            let offset = params.get(1).and_then(|p| p.as_u64()).unwrap_or(0) as usize;
-            let desc = params.get(2).and_then(|p| p.as_bool()).unwrap_or(false);
-            let (hits, has_more) = dict.mdx.suggest_page(q, offset, 20, desc)?;
-            let items: Vec<[Value; 2]> = hits
-                .into_iter()
-                .map(|(w, k)| [json!(w), json!(k)])
-                .collect();
-            Ok(ok(json!({"items": items, "has_more": has_more})))
-        }
-        "load_text" => {
-            let k = params.get(0).and_then(|p| p.as_u64()).unwrap_or(0) as u32;
-            Ok(ok(json!(dict.mdx.text(k)?.unwrap_or_default())))
-        }
-        "random" => {
-            let index = dict.mdx.index()?;
-            let i = rand_index(index.words.len());
-            Ok(ok(json!({
-                "word": index.words[i],
-                "k_id": (i + 1) as u32,
-            })))
-        }
-        "initials" => {
-            let count = params.get(0).and_then(|p| p.as_u64()).unwrap_or(64) as usize;
-            Ok(ok(json!(dict.mdx.anchors(count)?)))
-        }
-        "jump" => {
-            let at = params.get(0).and_then(|p| p.as_u64()).unwrap_or(0) as usize;
-            let desc = params.get(1).and_then(|p| p.as_bool()).unwrap_or(false);
-            let n = dict.mdx.index()?.words.len();
-            let at = at.min(n.saturating_sub(1));
-            let offset = if desc {
-                n.saturating_sub(1).saturating_sub(at)
-            } else {
-                at
-            };
-            Ok(ok(json!({"offset": offset})))
-        }
-        "redirect" => {
-            let k = params.get(0).cloned().unwrap_or(Value::Null);
-            let _ = state.tx.send(
-                json!({"event": "redirect", "dict": dict.id, "params": [k]}).to_string(),
-            );
-            Ok(ok(Value::Null))
-        }
-        _ => Ok(json!({"id": id, "result": null, "error": "unknown method"})),
+    match RPC_METHODS.iter().find(|(name, _)| *name == method) {
+        Some((_, handler)) => handler(state, dict, params),
+        None => Err("unknown method".to_string()),
     }
+}
+
+fn param_str(params: &Value, at: usize) -> &str {
+    params.get(at).and_then(|p| p.as_str()).unwrap_or("")
+}
+
+fn param_usize(params: &Value, at: usize, default: usize) -> usize {
+    params
+        .get(at)
+        .and_then(|p| p.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(default)
+}
+
+fn param_bool(params: &Value, at: usize) -> bool {
+    params.get(at).and_then(|p| p.as_bool()).unwrap_or(false)
+}
+
+fn rpc_suggest_words(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
+    let q = param_str(params, 0);
+    let offset = param_usize(params, 1, 0);
+    let desc = param_bool(params, 2);
+    let (hits, has_more) = dict.mdx.suggest_page(q, offset, PAGE_SIZE, desc)?;
+    let items: Vec<[Value; 2]> = hits.into_iter().map(|(w, k)| [json!(w), json!(k)]).collect();
+    Ok(json!({"items": items, "has_more": has_more}))
+}
+
+fn rpc_load_text(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
+    let k = param_usize(params, 0, 0) as u32;
+    Ok(json!(dict.mdx.text(k)?.unwrap_or_default()))
+}
+
+fn rpc_random(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
+    let _ = params;
+    let index = dict.mdx.index()?;
+    let i = rand_index(index.words.len());
+    Ok(json!({"word": index.words[i], "k_id": (i + 1) as u32}))
+}
+
+fn rpc_initials(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
+    let count = param_usize(params, 0, 64);
+    Ok(json!(dict.mdx.anchors(count)?))
+}
+
+fn rpc_jump(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
+    let at = param_usize(params, 0, 0);
+    let desc = param_bool(params, 1);
+    let n = dict.mdx.index()?.words.len();
+    let at = at.min(n.saturating_sub(1));
+    let offset = if desc {
+        n.saturating_sub(1).saturating_sub(at)
+    } else {
+        at
+    };
+    Ok(json!({"offset": offset}))
+}
+
+/// Broadcast the picked entry to every attached client of this dictionary.
+fn rpc_redirect(state: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
+    let k = params.get(0).cloned().unwrap_or(Value::Null);
+    let _ = state.tx.send(
+        json!({"event": "redirect", "dict": dict.id, "params": [k]}).to_string(),
+    );
+    Ok(Value::Null)
 }
 
 fn help() -> ! {
@@ -756,12 +855,7 @@ fn spawn_watcher(dirs: Vec<(PathBuf, Vec<usize>)>, tx: broadcast::Sender<String>
             let Ok(event) = res else {
                 continue;
             };
-            let edited = event.paths.iter().any(|p| {
-                p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| e.eq_ignore_ascii_case("css") || e.eq_ignore_ascii_case("js"))
-                    .unwrap_or(false)
-            });
+            let edited = event.paths.iter().any(|p| is_hot_reloadable(p));
             if !edited {
                 continue;
             }
@@ -806,12 +900,12 @@ async fn main() -> std::io::Result<()> {
         std::process::exit(1);
     }
 
-    let mut dicts: Vec<Dict> = Vec::new();
+    let mut dicts: Vec<Arc<Dict>> = Vec::new();
     for path in files {
         match open(&path) {
             Ok(mdx) => {
                 let id = dicts.len();
-                dicts.push(Dict::new(id, path, mdx));
+                dicts.push(Arc::new(Dict::new(id, path, mdx)));
             }
             Err(e) => eprintln!("prev: skipping {}: {e}", path.display()),
         }
@@ -921,5 +1015,29 @@ mod tests {
     fn leaves_prefixed_values_alone() {
         let body = r#"<a href="?u=entry://foo">x</a>"#;
         assert_eq!(rw(body), body);
+    }
+
+    /// `dict_base` writes the route and `dict_from_referer` reads it back; a
+    /// change to one without the other would silently break root-absolute
+    /// resources, so the pair is pinned together.
+    #[test]
+    fn dict_route_round_trips() {
+        for base in ["", "/mdx-preview", "/deep/nested"] {
+            let built = dict_base(base, 3, "res");
+            assert_eq!(built, format!("{base}/api/d/3/res/"));
+            let referer = format!("{base}/api/d/3/item/17");
+            assert_eq!(dict_from_referer(&referer), Some(3));
+        }
+        assert_eq!(dict_from_referer("https://example.com/other/1"), None);
+    }
+
+    #[test]
+    fn hot_reloadable_matches_disk_override() {
+        for ext in ["css", "js", "CSS", "JS"] {
+            assert!(is_hot_reloadable(Path::new(&format!("a.{ext}"))), "{ext}");
+        }
+        for ext in ["txt", "png", "mdd", ""] {
+            assert!(!is_hot_reloadable(Path::new(&format!("a.{ext}"))), "{ext}");
+        }
     }
 }

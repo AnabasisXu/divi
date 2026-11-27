@@ -6,8 +6,11 @@
     <meta charset="utf-8" />
     <meta name="renderer" content="webkit" />
     <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
-    <link rel="stylesheet" href="/dist/site.css">
-    <script src="/dist/utils.js" defer></script>
+    <!-- Relative so the page works under any --base without server-side rewriting.
+         {{MOUNT}} is filled in when the shell is served. -->
+    <link rel="stylesheet" href="dist/site.css">
+    <script>window.PREVIEW_MOUNT = "{{MOUNT}}";</script>
+    <script src="dist/utils.js" defer></script>
 </head>
 
 <body>

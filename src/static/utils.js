@@ -6,6 +6,13 @@ var els = {};
 var conn = null;
 var rpc = null;
 
+// Mount prefix, injected by the shell page. Every request URL is built from it,
+// so the client never hardcodes where the app is mounted.
+function mount(path) {
+    var b = (typeof window !== 'undefined' && window.PREVIEW_MOUNT) || '';
+    return b + path;
+}
+
 // Sidebar state: current query, loaded rows, paging base/order, selection.
 var state = {
     dict: 0,
@@ -109,7 +116,7 @@ function ajax_ws(path, callbacks) {
 }
 
 function bind_ws() {
-    rpc = ajax_ws('/api/v1/ws/', {
+    rpc = ajax_ws(mount('/api/v1/ws/'), {
         onopen: function () {
             load_initials();
             // The list may have been requested before the handshake finished;
@@ -142,7 +149,7 @@ function reload_entry() {
     clearTimeout(reloadTimer);
     reloadTimer = setTimeout(function () {
         if (!state.k_id) return;
-        var url = '/api/d/' + state.dict + '/item/' + state.k_id + '?t=' + Date.now();
+        var url = mount('/api/d/' + state.dict + '/item/' + state.k_id) + '?t=' + Date.now();
         els.entry.setAttribute('src', url);
     }, 200);
 }
@@ -290,7 +297,7 @@ function navigate(k_id, remember) {
     if (k_id === null || k_id === undefined) return;
     if (remember !== false) record_history(k_id);
     state.k_id = parseInt(k_id, 10);
-    var url = '/api/d/' + state.dict + '/item/' + k_id;
+    var url = mount('/api/d/' + state.dict + '/item/' + k_id);
     // Ignore the hot-reload cache-buster: re-picking the same entry should not
     // reload the iframe a second time.
     var current = (els.entry.getAttribute('src') || '').split('?')[0];
@@ -898,7 +905,7 @@ function bind_dict_picker() {
 }
 
 function load_status() {
-    fetch('/api/parser')
+    fetch(mount('/api/parser'))
         .then(function (r) { return r.json(); })
         .then(function (data) {
             state.dicts = data.dicts || [];
