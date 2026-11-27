@@ -15,7 +15,9 @@ use futures_util::StreamExt;
 use mdict::{load_resources, norm_res, open, Mdx, Resources};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::broadcast;
@@ -62,6 +64,10 @@ struct Dict {
     mdx: Mdx,
     /// .mdd archives, indexed on first resource request.
     resources: OnceLock<Resources>,
+    /// Identity of the files behind `id`. Resource URLs carry only the runtime
+    /// dictionary index, so this is what tells the browser's cache that the
+    /// dictionary occupying that index has been replaced.
+    fingerprint: String,
 }
 
 /// One resource body plus the headers the HTTP layer should send.
@@ -69,6 +75,9 @@ struct ResourceBody {
     bytes: Vec<u8>,
     mime: &'static str,
     cache: &'static str,
+    /// Validator for the .mdd copy; `None` for hot-reload overrides, which are
+    /// already `no-store` and come from disk on every request.
+    etag: Option<String>,
 }
 
 /// Result of resolving `/api/d/N/res/<rel>`: a body, a miss, or a read failure.
@@ -84,12 +93,14 @@ impl Dict {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let fingerprint = dict_fingerprint(&path);
         Dict {
             id,
             name,
             path,
             mdx,
             resources: OnceLock::new(),
+            fingerprint,
         }
     }
 
@@ -113,7 +124,11 @@ impl Dict {
             Some(Ok(bytes)) => ResourceLookup::Found(ResourceBody {
                 bytes,
                 mime: mime_of(&key),
-                cache: "public, max-age=3600",
+                // Revalidate every use: the URL is keyed by dictionary index,
+                // not identity, so a long-lived entry may belong to whatever
+                // dictionary held this index when it was cached.
+                cache: "no-cache",
+                etag: Some(resource_etag(&self.fingerprint, &key)),
             }),
             Some(Err(e)) => ResourceLookup::Failed(format!("READ_ERROR: {e}")),
             None => ResourceLookup::Missing,
@@ -137,6 +152,7 @@ impl Dict {
             bytes,
             mime: mime_of(rel),
             cache: "no-store",
+            etag: None,
         })
     }
 }
@@ -153,6 +169,86 @@ fn is_hot_reloadable(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| HOT_EXTENSIONS.iter().any(|h| e.eq_ignore_ascii_case(h)))
+        .unwrap_or(false)
+}
+
+/// Identity of a dictionary's files, used as the HTTP validator for its
+/// resources. Metadata only: hashing a 50 MB .mdd on every start would cost
+/// more than it buys, and replacing a file always moves its size or mtime.
+fn dict_fingerprint(path: &Path) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let own = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    own.hash(&mut h);
+    hash_file_meta(&own, &mut h);
+    if let (Some(dir), Some(stem)) = (own.parent(), own.file_stem()) {
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut archives: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|p| is_archive_of(p, stem))
+                .collect();
+            archives.sort();
+            for archive in archives {
+                archive.file_name().hash(&mut h);
+                hash_file_meta(&archive, &mut h);
+            }
+        }
+    }
+    format!("{:016x}", h.finish())
+}
+
+fn hash_file_meta(path: &Path, h: &mut impl Hasher) {
+    match fs::metadata(path) {
+        Ok(meta) => {
+            meta.len().hash(h);
+            if let Ok(modified) = meta.modified() {
+                if let Ok(since) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    since.as_secs().hash(h);
+                    since.subsec_nanos().hash(h);
+                }
+            }
+        }
+        Err(_) => path.hash(h),
+    }
+}
+
+/// `<stem>.mdd`, `<stem>.1.mdd`, … — the archives `load_resources` reads.
+fn is_archive_of(path: &Path, stem: &OsStr) -> bool {
+    let (Some(name), Some(stem)) = (path.file_name().and_then(|n| n.to_str()), stem.to_str())
+    else {
+        return false;
+    };
+    match name.strip_prefix(stem) {
+        Some(rest) => rest.starts_with('.') && name.to_ascii_lowercase().ends_with(".mdd"),
+        None => false,
+    }
+}
+
+fn resource_etag(fingerprint: &str, key: &str) -> String {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    format!("W/\"{fingerprint}-{:08x}\"", h.finish() as u32)
+}
+
+/// Whether `If-None-Match` covers `etag`. Weak comparison (RFC 9110 §13.1.2)
+/// ignores `W/` prefixes, and the header may carry a list or `*`.
+fn etag_list_matches(list: &str, etag: &str) -> bool {
+    let want = opaque_tag(etag);
+    list.split(',').any(|candidate| {
+        let candidate = candidate.trim();
+        candidate == "*" || opaque_tag(candidate) == want
+    })
+}
+
+fn opaque_tag(tag: &str) -> &str {
+    tag.trim().strip_prefix("W/").unwrap_or(tag.trim())
+}
+
+fn if_none_match(req: &HttpRequest, etag: &str) -> bool {
+    req.headers()
+        .get("if-none-match")
+        .and_then(|value| value.to_str().ok())
+        .map(|list| etag_list_matches(list, etag))
         .unwrap_or(false)
 }
 
@@ -433,24 +529,41 @@ async fn lookup(path: web::Path<(usize, String)>, state: web::Data<AppState>) ->
     }
 }
 
-fn serve_resource(dict: &Dict, rel: &str) -> HttpResponse {
+fn serve_resource(req: &HttpRequest, dict: &Dict, rel: &str) -> HttpResponse {
     match dict.resource(rel) {
-        ResourceLookup::Found(body) => HttpResponse::Ok()
-            .content_type(body.mime)
-            .insert_header(("Cache-Control", body.cache))
-            .body(body.bytes),
+        ResourceLookup::Found(body) => {
+            if let Some(tag) = body.etag.as_deref() {
+                if if_none_match(req, tag) {
+                    return HttpResponse::NotModified()
+                        .insert_header(("ETag", tag.to_owned()))
+                        .insert_header(("Cache-Control", body.cache))
+                        .finish();
+                }
+            }
+            let mut resp = HttpResponse::Ok();
+            resp.content_type(body.mime)
+                .insert_header(("Cache-Control", body.cache));
+            if let Some(tag) = body.etag {
+                resp.insert_header(("ETag", tag));
+            }
+            resp.body(body.bytes)
+        }
         ResourceLookup::Missing => HttpResponse::NotFound().body("NOT_FOUND"),
         ResourceLookup::Failed(e) => HttpResponse::InternalServerError().body(e),
     }
 }
 
 #[get("/api/d/{dict}/res/{path:.*}")]
-async fn res_file(path: web::Path<(usize, String)>, state: web::Data<AppState>) -> impl Responder {
+async fn res_file(
+    path: web::Path<(usize, String)>,
+    req: HttpRequest,
+    state: web::Data<AppState>,
+) -> impl Responder {
     let (d, rel) = path.into_inner();
     let Some(dict) = state.dicts.get(d) else {
         return unknown_dict();
     };
-    serve_resource(dict, &rel)
+    serve_resource(&req, dict, &rel)
 }
 
 /// Entries also reference resources with root-absolute paths (`/img.png`),
@@ -476,13 +589,13 @@ async fn fallback(req: HttpRequest, state: web::Data<AppState>) -> impl Responde
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     if let Some(dict) = dict_from_referer(referer).and_then(|d| state.dicts.get(d)) {
-        let resp = serve_resource(dict, rel);
+        let resp = serve_resource(&req, dict, rel);
         if resp.status() != StatusCode::NOT_FOUND {
             return resp;
         }
     }
     for dict in &state.dicts {
-        let resp = serve_resource(dict, rel);
+        let resp = serve_resource(&req, dict, rel);
         if resp.status() != StatusCode::NOT_FOUND {
             return resp;
         }
@@ -1029,6 +1142,46 @@ mod tests {
             assert_eq!(dict_from_referer(&referer), Some(3));
         }
         assert_eq!(dict_from_referer("https://example.com/other/1"), None);
+    }
+
+    #[test]
+    fn if_none_match_is_weak_and_list_aware() {
+        let tag = "W/\"abc-1\"";
+        assert!(etag_list_matches(tag, tag));
+        assert!(etag_list_matches("\"abc-1\"", tag), "weak/strong compare equal");
+        assert!(etag_list_matches("W/\"x\", W/\"abc-1\"", tag));
+        assert!(etag_list_matches("*", tag));
+        assert!(!etag_list_matches("W/\"abc-2\"", tag));
+        assert!(!etag_list_matches("", tag));
+    }
+
+    /// A dictionary is identified by its files, not by the index the URL
+    /// carries: replacing the .mdx/.mdd behind `d/0` must change the tag.
+    #[test]
+    fn fingerprint_tracks_the_files() {
+        let dir = std::env::temp_dir().join(format!("prev-fingerprint-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.mdx");
+        let b = dir.join("b.mdx");
+        fs::write(&a, b"1").unwrap();
+        fs::write(&b, b"22").unwrap();
+
+        let first = dict_fingerprint(&a);
+        assert_eq!(first, dict_fingerprint(&a), "stable for the same file");
+        assert_ne!(first, dict_fingerprint(&b), "different file, different tag");
+
+        fs::write(&a, b"333").unwrap();
+        let replaced = dict_fingerprint(&a);
+        assert_ne!(first, replaced, "replaced .mdx, new tag");
+
+        fs::write(dir.join("a.mdd"), b"x").unwrap();
+        assert_ne!(replaced, dict_fingerprint(&a), "its .mdd is part of the tag");
+        fs::write(dir.join("other.mdd"), b"x").unwrap();
+        let with_own = dict_fingerprint(&a);
+        fs::write(dir.join("other.mdd"), b"yy").unwrap();
+        assert_eq!(with_own, dict_fingerprint(&a), "another dictionary's .mdd is not");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

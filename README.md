@@ -91,7 +91,7 @@ prev <path>... [--port N] [--base PATH]
 - **多词典**：词条 id 是词典内序号 + 1，所有接口带词典下标——`/api/d/{dict}/item/{k_id}`、`/api/d/{dict}/lookup/{word}`、`/api/d/{dict}/res/{path}`；WebSocket 请求体增加 `dict` 字段。`/api/parser` 返回 `{dicts:[{id,name,count,path}]}`
 - **编码**：按头部 `Encoding` 用 `encoding_rs` 解码（UTF-8 / GBK / Big5 / Shift_JIS …），UTF-16 走单独分支
 - **重定向**：`@@@LINK=目标词头` 在请求时解析（最多 16 跳，带环检测），只在本词典内跳转
-- **资源**：`.mdd` 按需读取压缩块；词条页用 `<base href="{base}/api/d/{dict}/res/">` 把相对路径固定到所属词典。根绝对路径（`/img.png`）不带词典信息，兜底路由先看请求的 `Referer`（`/api/d/{n}/...`）再按加载顺序找第一个命中
+- **资源**：`.mdd` 按需读取压缩块；词条页用 `<base href="{base}/api/d/{dict}/res/">` 把相对路径固定到所属词典。`.mdd` 资源带 `Cache-Control: no-cache` 和 `ETag`（词典指纹 = 路径 + `.mdx`/`.mdd` 的 size 与 mtime），URL 里的下标没变而磁盘上的词典被替换时，浏览器会立刻取到新副本而不是上一本的 CSS/字体；同目录 `.css`/`.js` 覆盖仍是 `no-store`。根绝对路径（`/img.png`）不带词典信息，兜底路由先看请求的 `Referer`（`/api/d/{n}/...`）再按加载顺序找第一个命中
 - **热更新**：词典同目录下与资源同相对路径的 `.css` / `.js` 会**优先于** `.mdd` 内的副本（`Cache-Control: no-store`）；文件保存时 `notify` 监听目录，WebSocket 广播 `{"event":"reload","dict":N}`，浏览器重载当前词条并带时间戳绕过缓存。其他文件仍从 `.mdd` 读取
 - **链接**：渲染词条时把 `href="entry://词头"` 改写为词条路由（查不到目标词头则保留原样），`src|href="sound://文件"` 改写为 `.mdd` 资源路由
 - **挂载**：所有路由通过 `web::scope(--base)` 挂载。外壳页用相对链接加载 `dist/site.css`、`dist/utils.js`，前缀以 `window.PREVIEW_MOUNT` 一次性注入，前端所有请求地址由 `mount()` 拼接，服务端不再做字符串替换；裸 `/` 和裸 `{base}` 都 302 到 `{base}/`
@@ -149,7 +149,7 @@ cargo zigbuild --release --target x86_64-pc-windows-gnu
 - `@@@LINK=` 只在本词典内跳转，不跨词典
 - 排序方向是全局设置，不按词典分别记忆
 - 超大词典的索引常驻内存：百万级词条约 130–150 MB，随词头数量线性增长
-- 页面外壳、前端脚本与词条页都不缓存（`Cache-Control: no-store`）；升级 prev 后如果还开着旧标签页，刷新一次即可，否则旧页面会继续调用上一版的接口地址并得到 404
+- 页面外壳、前端脚本与词条页都不缓存（`Cache-Control: no-store`）；升级 prev 后如果还开着旧标签页，刷新一次即可，否则旧页面会继续调用上一版的接口地址并得到 404。`.mdd` 资源可缓存但每次使用都带 `ETag` 重新校验（未变返回 304），换词典后不会沿用上一本词典的样式与字体
 
 ## 测试
 
