@@ -1219,10 +1219,27 @@ def run_ui(ctx, args):
                 page.wait_for_timeout(50)
                 eq(page.evaluate("document.activeElement.id"), "query", "Ctrl+L focus")
                 order = page.inner_text("#sort-btn")
-                page.keyboard.press("Control+r")
+                page.keyboard.press("Alt+r")
                 page.wait_for_timeout(350)
-                check(page.inner_text("#sort-btn") != order, "Ctrl+R did not toggle order")
+                check(page.inner_text("#sort-btn") != order, "Alt+R did not toggle order")
             step("shortcuts", shortcuts)
+
+            def browse_mode():
+                page.keyboard.press("Alt+v")
+                page.wait_for_timeout(200)
+                check("浏览模式" in page.inner_text("#status"), "Alt+V did not turn browse on")
+                before = page.get_attribute("#entry", "src")
+                page.keyboard.press("ArrowDown")
+                page.wait_for_timeout(700)
+                after = page.get_attribute("#entry", "src") or ""
+                check("/api/d/" in after and after != before, f"browse did not open on ArrowDown ({before} -> {after})")
+                page.keyboard.press("Alt+v")
+                page.wait_for_timeout(200)
+                check("浏览模式" not in page.inner_text("#status"), "Alt+V did not turn browse off")
+                page.keyboard.press("ArrowDown")
+                page.wait_for_timeout(600)
+                eq(page.get_attribute("#entry", "src") or "", after, "ArrowDown opened an entry with browse off")
+            step("browse_mode", browse_mode)
 
             def picker():
                 page.keyboard.press("Control+p")

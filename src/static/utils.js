@@ -24,6 +24,8 @@ var state = {
     selected: -1,
     base: 0,
     desc: false,
+    // Alt+V: moving the selection opens the entry instead of waiting for Enter.
+    browse: false,
     gen: 0,
     total: 0,
     anchors: [],
@@ -379,7 +381,7 @@ function jump_to_offset(offset, select_last) {
     els.list.scrollTop = 0;
     load_at(state.base, function (ok) {
         if (!ok || !els.list.children.length) return;
-        set_active(select_last ? els.list.children.length - 1 : 0);
+        move_select(select_last ? els.list.children.length - 1 : 0);
     });
 }
 
@@ -390,6 +392,13 @@ function flush_pending() {
     move_active(delta);
 }
 
+// Move the highlight; in browse mode the newly selected entry opens at once.
+function move_select(index) {
+    var before = state.selected;
+    set_active(index);
+    if (state.browse && state.selected !== before) pick_active();
+}
+
 function move_active(delta) {
     var rows = els.list.children;
     if (!rows.length) return;
@@ -398,23 +407,25 @@ function move_active(delta) {
         state.pendingMove += delta;
         return;
     }
-    var from = state.selected < 0 ? 0 : state.selected;
+    // Plain navigation keeps the historical "first press steps past the top"
+    // behaviour; browsing starts on the first row so one Down opens a hit.
+    var from = state.selected < 0 ? (state.browse ? -1 : 0) : state.selected;
     var next = from + delta;
     if (next < 0) {
         // PgUp above the first loaded row: pull the page before it.
         if (state.base > 0) {
             load_prev(function (ok, added) {
-                set_active(ok ? Math.max(0, from + added + delta) : 0);
+                move_select(ok ? Math.max(0, from + added + delta) : 0);
             });
         } else {
-            set_active(0);
+            move_select(0);
         }
         return;
     }
     if (next > rows.length - 1) {
         // PgDn/End past the loaded rows: pull one more page, then keep moving.
         if (!state.hasMore) {
-            set_active(rows.length - 1);
+            move_select(rows.length - 1);
             return;
         }
         var overflow = next - (rows.length - 1);
@@ -422,11 +433,11 @@ function move_active(delta) {
         load_more(function (ok) {
             if (!ok) return;
             var grown = els.list.children.length;
-            if (grown > at) set_active(Math.min(grown - 1, at - 1 + overflow));
+            if (grown > at) move_select(Math.min(grown - 1, at - 1 + overflow));
         });
         return;
     }
-    set_active(next);
+    move_select(next);
     // Keep a page of history above the selection so PgUp never hits a wall.
     if (state.base > 0 && next <= 3) load_prev();
 }
@@ -436,6 +447,16 @@ function pick_active() {
     if (!rows.length) return;
     var index = state.selected < 0 ? 0 : state.selected;
     pick(rows[index].dataset.id);
+}
+
+function set_browse(on) {
+    state.browse = !!on;
+    try { localStorage.setItem('preview.browse', state.browse ? '1' : '0'); } catch (e) { }
+    update_status();
+}
+
+function toggle_browse() {
+    set_browse(!state.browse);
 }
 
 function set_order(desc) {
@@ -625,9 +646,12 @@ function bind_events() {
             e.preventDefault();
             els.query.focus();
             els.query.select();
-        } else if (e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === 'r' || e.key === 'R')) {
+        } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'r' || e.key === 'R')) {
             e.preventDefault();
             set_order(!state.desc);
+        } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'v' || e.key === 'V')) {
+            e.preventDefault();
+            toggle_browse();
         } else if (e.altKey && e.key === 'ArrowLeft') {
             e.preventDefault();
             go_history(-1);
@@ -712,6 +736,7 @@ function update_status() {
     if (state.dicts.length > 1) {
         text += ' (' + (state.dict + 1) + '/' + state.dicts.length + ')';
     }
+    if (state.browse) text += ' · 浏览模式';
     els.status.textContent = text;
 }
 
@@ -939,6 +964,7 @@ window.addEventListener('DOMContentLoaded', function () {
     set_width(savedWidth > 0 ? savedWidth : DEFAULT_WIDTH, false);
 
     state.desc = localStorage.getItem('preview.desc') === '1';
+    state.browse = localStorage.getItem('preview.browse') === '1';
     els.sortBtn.textContent = state.desc ? '↓' : '↑';
     els.sortBtn.title = state.desc ? '当前倒序，点击切正序' : '当前正序，点击切倒序';
 
