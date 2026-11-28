@@ -707,10 +707,12 @@ async fn ws(
                     let id = req.get("id").cloned().unwrap_or(Value::Null);
                     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
                     let params = req.get("params").cloned().unwrap_or(json!([]));
-                    let dict = req
-                        .get("dict")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|v| state2.dicts.get(v as usize))
+                    // -1 asks for every dictionary (union search); a missing
+                    // or unknown id is still an error.
+                    let target = req.get("dict").and_then(|v| v.as_i64());
+                    let dict = target
+                        .and_then(|v| usize::try_from(v).ok())
+                        .and_then(|v| state2.dicts.get(v))
                         .cloned();
                     let method = method.to_string();
                     // Same reason as the HTTP handlers: a method may build the
@@ -719,13 +721,18 @@ async fn ws(
                     let dispatch = {
                         let state3 = state2.clone();
                         async move {
-                            match dict {
-                                Some(dict) => web::block(move || {
+                            match (target, dict) {
+                                (Some(-1), _) => web::block(move || {
+                                    rpc_union(&state3, &method, &params)
+                                })
+                                .await
+                                .unwrap_or_else(|e| Err(e.to_string())),
+                                (_, Some(dict)) => web::block(move || {
                                     rpc_dispatch(&state3, &dict, &method, &params)
                                 })
                                 .await
                                 .unwrap_or_else(|e| Err(e.to_string())),
-                                None => Err("unknown dictionary".to_string()),
+                                _ => Err("unknown dictionary".to_string()),
                             }
                         }
                     };
@@ -822,6 +829,43 @@ fn rpc_suggest_words(_: &AppState, dict: &Dict, params: &Value) -> Result<Value,
     Ok(json!({"items": items, "has_more": has_more}))
 }
 
+/// Union search: one query against every loaded dictionary. Only lookups make
+/// sense without a dictionary, so the other methods keep requiring one.
+fn rpc_union(state: &AppState, method: &str, params: &Value) -> Result<Value, String> {
+    match method {
+        "suggest_words" => rpc_suggest_union(state, params),
+        _ => Err("union mode only serves suggest_words".to_string()),
+    }
+}
+
+fn rpc_suggest_union(state: &AppState, params: &Value) -> Result<Value, String> {
+    let q = param_str(params, 0).trim();
+    if q.is_empty() {
+        // Merging whole dictionaries would be a k-way sort of every headword;
+        // union mode is for lookups, so it starts empty.
+        return Ok(json!({"items": [], "has_more": false}));
+    }
+    let desc = param_bool(params, 2);
+    let mut items = Vec::new();
+    for dict in &state.dicts {
+        let (hits, _) = dict.mdx.suggest_page(q, 0, PAGE_SIZE, desc)?;
+        for (word, k) in hits {
+            items.push((word, k, dict.id));
+        }
+    }
+    Ok(json!({"items": union_items(items), "has_more": false}))
+}
+
+/// Merge per-dictionary hits into one alphabetized list. Each item carries its
+/// dictionary id so the client can open it without leaving union mode.
+fn union_items(mut items: Vec<(String, u32, usize)>) -> Vec<[Value; 3]> {
+    items.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)).then(a.1.cmp(&b.1)));
+    items
+        .into_iter()
+        .map(|(word, k, dict)| [json!(word), json!(k), json!(dict)])
+        .collect()
+}
+
 fn rpc_load_text(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
     let k = param_usize(params, 0, 0) as u32;
     Ok(json!(dict.mdx.text(k)?.unwrap_or_default()))
@@ -865,14 +909,18 @@ fn help() -> ! {
     println!(
         "prev — single-file MDict (.mdx) viewer\n\
          \n\
-         usage: prev <path>... [--port N] [--base PATH]\n\
+         usage: prev <path>... [-g GROUP]... [--port N] [--base PATH]\n\
          \n\
-         \x20 <path>        .mdx file, or a directory searched for *.mdx\n\
-         \x20 --port N      listen port on 127.0.0.1 (default 3030)\n\
-         \x20 --base PATH   public mount prefix (default /mdx-preview)\n\
-         \x20 -h, --help    show this help\n\
-         \x20 -V, --version print the version\n\
+         \x20 <path>          .mdx file, or a directory searched for *.mdx\n\
+         \x20 -g, --group NAME add the paths listed in NAME.txt\n\
+         \x20 --port N        listen port on 127.0.0.1 (default 3030)\n\
+         \x20 --base PATH     public mount prefix (default /mdx-preview)\n\
+         \x20 -h, --help      show this help\n\
+         \x20 -V, --version   print the version\n\
          \n\
+         groups: NAME.txt under $PREVIEW_GROUP_DIR, else %APPDATA%\\prev\\groups\n\
+         (POSIX: $XDG_CONFIG_HOME/prev/groups); one path per line, # comments,\n\
+         relative paths resolve against the group file. -g repeats.\n\
          env: PREVIEW_BASE is the default when --base is absent"
     );
     std::process::exit(0);
@@ -886,6 +934,80 @@ fn version() -> ! {
 fn usage() -> ! {
     eprintln!("prev: invalid arguments; try --help");
     std::process::exit(2);
+}
+
+/// Directory searched by `-g NAME`; `--group ./file.txt` bypasses it.
+fn group_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("PREVIEW_GROUP_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        return PathBuf::from(appdata).join("prev").join("groups");
+    }
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+        });
+    base.join("prev").join("groups")
+}
+
+/// One group: either an existing file, or `NAME.txt` under `group_dir()`.
+fn load_group(spec: &str) -> Result<Vec<String>, String> {
+    let direct = PathBuf::from(spec);
+    let file = if direct.is_file() {
+        direct
+    } else {
+        let dir = group_dir();
+        let named = dir.join(format!("{spec}.txt"));
+        if !named.is_file() {
+            return Err(missing_group(spec, &dir));
+        }
+        named
+    };
+    let text = fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let base = file.parent().unwrap_or_else(|| Path::new("."));
+    Ok(parse_group(&text, base))
+}
+
+/// One path per line, `#` starts a comment, blanks are skipped, and a relative
+/// path is resolved against the group file so a group can sit next to its
+/// dictionaries.
+fn parse_group(text: &str, base: &Path) -> Vec<String> {
+    text.lines()
+        .map(|line| line.split('#').next().unwrap_or("").trim())
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let path = PathBuf::from(line);
+            if path.is_absolute() {
+                line.to_string()
+            } else {
+                base.join(path).to_string_lossy().into_owned()
+            }
+        })
+        .collect()
+}
+
+fn missing_group(spec: &str, dir: &Path) -> String {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("txt") {
+                path.file_stem().map(|s| s.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    if names.is_empty() {
+        format!("unknown group {spec:?}: no group files in {}", dir.display())
+    } else {
+        format!("unknown group {spec:?}: available: {}", names.join(", "))
+    }
 }
 
 fn is_mdx(path: &Path) -> bool {
@@ -986,6 +1108,7 @@ fn spawn_watcher(dirs: Vec<(PathBuf, Vec<usize>)>, tx: broadcast::Sender<String>
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let mut inputs: Vec<String> = Vec::new();
+    let mut groups: Vec<String> = Vec::new();
     let mut port: u16 = 3030;
     let mut base = std::env::var("PREVIEW_BASE").unwrap_or_else(|_| "/mdx-preview".into());
     let mut args = std::env::args().skip(1);
@@ -998,9 +1121,19 @@ async fn main() -> std::io::Result<()> {
                     .unwrap_or_else(|| usage())
             }
             "--base" | "-b" => base = args.next().unwrap_or_else(|| usage()),
+            "--group" | "-g" => groups.push(args.next().unwrap_or_else(|| usage())),
             "--help" | "-h" => help(),
             "--version" | "-V" => version(),
             _ => inputs.push(a),
+        }
+    }
+    for spec in &groups {
+        match load_group(spec) {
+            Ok(paths) => inputs.extend(paths),
+            Err(e) => {
+                eprintln!("prev: {e}");
+                std::process::exit(2);
+            }
         }
     }
     if inputs.is_empty() {
@@ -1142,6 +1275,47 @@ mod tests {
             assert_eq!(dict_from_referer(&referer), Some(3));
         }
         assert_eq!(dict_from_referer("https://example.com/other/1"), None);
+    }
+
+    #[test]
+    fn group_files_are_lines_with_comments() {
+        let base = std::env::temp_dir();
+        let absolute = base.join("a.mdx");
+        let text = format!("# 注释\n\n{}\nb.mdx  # 行尾注释\n  sub/c.mdx  \n", absolute.display());
+        let got = parse_group(&text, &base);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0], absolute.to_string_lossy());
+        assert_eq!(got[1], base.join("b.mdx").to_string_lossy());
+        assert_eq!(got[2], base.join("sub/c.mdx").to_string_lossy());
+    }
+
+    #[test]
+    fn union_merges_by_headword_then_dictionary() {
+        let items = vec![
+            ("beta".to_string(), 2, 1),
+            ("alpha".to_string(), 1, 0),
+            ("beta".to_string(), 3, 0),
+        ];
+        let got = union_items(items);
+        assert_eq!(got.len(), 3);
+        let shape: Vec<(String, u64, u64)> = got
+            .iter()
+            .map(|row| {
+                (
+                    row[0].as_str().unwrap_or("").to_string(),
+                    row[1].as_u64().unwrap_or(0),
+                    row[2].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec![
+                ("alpha".to_string(), 1, 0),
+                ("beta".to_string(), 3, 0),
+                ("beta".to_string(), 2, 1),
+            ]
+        );
     }
 
     #[test]

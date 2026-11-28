@@ -1241,6 +1241,21 @@ def run_ui(ctx, args):
                 eq(page.get_attribute("#entry", "src") or "", after, "ArrowDown opened an entry with browse off")
             step("browse_mode", browse_mode)
 
+            def union_mode():
+                page.fill("#query", "a")
+                page.wait_for_timeout(700)
+                single = page.locator(".word-row").count()
+                page.keyboard.press("Alt+m")
+                page.wait_for_timeout(1000)
+                check("联合查词" in page.inner_text("#status"), "Alt+M did not turn union on")
+                check(page.locator(".word-row").count() >= single, "union shrank the list")
+                check(page.locator(".word-dict").count() > 0, "union rows carry no dictionary badge")
+                page.keyboard.press("Alt+m")
+                page.wait_for_timeout(900)
+                check("联合查词" not in page.inner_text("#status"), "Alt+M did not turn union off")
+                eq(page.locator(".word-dict").count(), 0, "badges survived union off")
+            step("union_mode", union_mode)
+
             def picker():
                 page.keyboard.press("Control+p")
                 page.wait_for_timeout(200)

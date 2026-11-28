@@ -37,19 +37,21 @@ prev a.mdx b.mdx --port 8080 --base ""
 ### 参数
 
 ```
-prev <path>... [--port N] [--base PATH]
+prev <path>... [-g GROUP]... [--port N] [--base PATH]
 
-  <path>        .mdx 文件，或目录（递归查找 *.mdx，含子目录）
-  --port N      监听端口，默认 3030（只绑定 127.0.0.1）
-  --base PATH   公开挂载前缀，默认 /mdx-preview
-  -h, --help    输出版本与用法后退出
-  -V, --version 输出程序版本
+  <path>          .mdx 文件，或目录（递归查找 *.mdx，含子目录）
+  -g, --group NAME 追加 NAME.txt 里列出的路径（可重复）
+  --port N        监听端口，默认 3030（只绑定 127.0.0.1）
+  --base PATH     公开挂载前缀，默认 /mdx-preview
+  -h, --help      输出版本与用法后退出
+  -V, --version   输出程序版本
 ```
 
 - `--base ""` 表示挂在站点根路径（`http://127.0.0.1:3030/`）
 - 前缀可以是 `mdx-preview`、`/mdx-preview/` 等写法，自动规范化
 - 环境变量 `PREVIEW_BASE` 提供默认值，`--base` 覆盖它
 - 目录递归不跟随符号链接目录；同一文件重复给出只加载一次；解析失败的词典跳过并打印原因
+- **群组**：`-g NAME` 读取 `NAME.txt`，一行一个路径，`#` 起注释，相对路径按组文件所在目录解析；`-g ./path/file.txt` 也可直接给文件。组文件默认放在 `$PREVIEW_GROUP_DIR`，未设置时 Windows 取 `%APPDATA%\prev\groups`、POSIX 取 `$XDG_CONFIG_HOME/prev/groups`。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束
 
 ## 界面与快捷键
 
@@ -70,6 +72,7 @@ prev <path>... [--port N] [--base PATH]
 | Alt+← / Alt+→ | 在访问过的词条间后退 / 前进（可跨词典） |
 | Alt+R | 切换正序/倒序（同搜索框右侧按钮），选择会记住 |
 | Alt+V | 浏览模式开关：开启后 ↑/↓、PgUp/PgDn、Home/End 移到哪条就打开哪条，不必再按 Enter；状态栏显示“浏览模式”，开关会记住 |
+| Alt+M | 联合查词开关：左栏把全部词典的命中合并在一个列表里（行尾标出词典名）；点选后按该行所属词典打开，左栏保持合并；再按退出，开关会记住。联合模式下 `Home/End` 与跳转条不生效（合并列表没有全局首尾） |
 | 搜索框右侧按钮 | `↑` 正序 / `↓` 倒序（词典文件原序的正向或反向），刷新后保持 |
 | 搜索框下方跳转条 | 均匀覆盖全部词头：第一个按钮对应第 1 条、最后一个对应最后一条，中间等距；按钮数量随左栏宽度自适应，不横向滚动 |
 | 左栏分隔条 | 拖动调整宽度（存 localStorage），双击复位 260 px |
@@ -89,6 +92,7 @@ prev <path>... [--port N] [--base PATH]
 - **解析**：单文件内实现 MDict v2/v1 读取，`Encrypted=2` 的 key block info 用 RIPEMD128 + 滚动 XOR 还原
 - **启动**：只 `mmap` 文件和解析头部、记录块目录；key 段（词头表）在首次使用该词典时才解压，`.mdd` 索引在首次取资源时才建立。因此目录模式下加载几十部词典也只有毫秒级启动开销
 - **内存**：词头索引与记录块目录常驻，正文按需解压；未被浏览过的词典只占一个 mmap
+- **联合查词**：WebSocket 的 `dict` 传 `-1` 表示「全部词典」，`suggest_words` 会把每部词典的前 `PAGE_SIZE` 条命中按词头归并（同一词头按词典序），每条带上是第几部词典；其它方法仍要求具体词典
 - **多词典**：词条 id 是词典内序号 + 1，所有接口带词典下标——`/api/d/{dict}/item/{k_id}`、`/api/d/{dict}/lookup/{word}`、`/api/d/{dict}/res/{path}`；WebSocket 请求体增加 `dict` 字段。`/api/parser` 返回 `{dicts:[{id,name,count,path}]}`
 - **编码**：按头部 `Encoding` 用 `encoding_rs` 解码（UTF-8 / GBK / Big5 / Shift_JIS …），UTF-16 走单独分支
 - **重定向**：`@@@LINK=目标词头` 在请求时解析（最多 16 跳，带环检测），只在本词典内跳转

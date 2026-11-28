@@ -5,6 +5,7 @@ var PREVIEW_DEBUG = false;
 var els = {};
 var conn = null;
 var rpc = null;
+var rpc_list = null;
 
 // Mount prefix, injected by the shell page. Every request URL is built from it,
 // so the client never hardcodes where the app is mounted.
@@ -26,6 +27,9 @@ var state = {
     desc: false,
     // Alt+V: moving the selection opens the entry instead of waiting for Enter.
     browse: false,
+    // Sidebar source: the current dictionary, or -1 when Alt+M merges them all.
+    listDict: 0,
+    union: false,
     gen: 0,
     total: 0,
     anchors: [],
@@ -97,7 +101,7 @@ function ajax_ws(path, callbacks) {
     };
 
     // Return function used for sending AJAX requests.
-    return function (callback, method) {
+    return function (dictId, callback, method) {
         if (typeof callback != 'function') throw 'TypeError callback';
         if (typeof method != 'string') throw 'TypeError method';
 
@@ -107,8 +111,8 @@ function ajax_ws(path, callbacks) {
         } while (callbacks[id]);
 
         callbacks[id] = callback;
-        var params = [].slice.call(arguments, 2);
-        var msg = JSON.stringify({ id: id, method: method, dict: state.dict, params: params });
+        var params = [].slice.call(arguments, 3);
+        var msg = JSON.stringify({ id: id, method: method, dict: dictId, params: params });
         if (socket.readyState === WebSocket.OPEN) {
             socket.send(msg);
         } else if (socket.readyState === WebSocket.CONNECTING) {
@@ -118,7 +122,7 @@ function ajax_ws(path, callbacks) {
 }
 
 function bind_ws() {
-    rpc = ajax_ws(mount('/api/v1/ws/'), {
+    var send = ajax_ws(mount('/api/v1/ws/'), {
         onopen: function () {
             load_initials();
             // The list may have been requested before the handshake finished;
@@ -140,6 +144,18 @@ function bind_ws() {
             reload_entry();
         }
     });
+    // The sidebar may merge every dictionary (-1) while the entry pane keeps
+    // showing one of them, so each request names its own source.
+    rpc = function (cb, method) {
+        var args = [].slice.call(arguments);
+        args.unshift(state.dict);
+        return send.apply(null, args);
+    };
+    rpc_list = function (cb, method) {
+        var args = [].slice.call(arguments);
+        args.unshift(state.listDict);
+        return send.apply(null, args);
+    };
 }
 
 // A CSS/JS file next to the dictionary was saved. Coalesce the burst of events
@@ -190,14 +206,27 @@ function highlight(word) {
     return frag;
 }
 
+function word_row(item) {
+    var row = document.createElement('div');
+    row.className = 'word-row';
+    row.dataset.id = item[1];
+    // Union results carry [word, id, dict]; the badge names the dictionary and
+    // the row remembers it so picking does not have to switch first.
+    if (item[2] !== undefined) {
+        row.dataset.dict = item[2];
+        var tag = document.createElement('span');
+        tag.className = 'word-dict';
+        tag.textContent = dict_name(item[2]) || ('#' + item[2]);
+        row.appendChild(tag);
+    }
+    row.appendChild(highlight(item[0]));
+    return row;
+}
+
 function append_rows(items) {
     var frag = document.createDocumentFragment();
     items.forEach(function (item) {
-        var row = document.createElement('div');
-        row.className = 'word-row';
-        row.dataset.id = item[1];
-        row.appendChild(highlight(item[0]));
-        frag.appendChild(row);
+        frag.appendChild(word_row(item));
     });
     els.list.appendChild(frag);
     state.items = state.items.concat(items);
@@ -209,7 +238,7 @@ function load_at(offset, done) {
     var gen = state.gen;
     var query = state.query;
     var desc = state.desc;
-    rpc(function (result, err) {
+    rpc_list(function (result, err) {
         if (gen !== state.gen) { // stale reply after a new search/jump
             if (done) done(false);
             return;
@@ -234,11 +263,7 @@ function load_more(done) {
 function prepend_rows(items) {
     var frag = document.createDocumentFragment();
     items.forEach(function (item) {
-        var row = document.createElement('div');
-        row.className = 'word-row';
-        row.dataset.id = item[1];
-        row.appendChild(highlight(item[0]));
-        frag.appendChild(row);
+        frag.appendChild(word_row(item));
     });
     els.list.insertBefore(frag, els.list.firstChild);
     state.items = items.concat(state.items);
@@ -255,7 +280,7 @@ function load_prev(done) {
     var query = state.query;
     var desc = state.desc;
     var old_height = els.list.scrollHeight;
-    rpc(function (result) {
+    rpc_list(function (result) {
         if (gen !== state.gen) { if (done) done(false, 0); return; }
         state.loading = false;
         var items = ((result && result.items) || []).slice(0, want);
@@ -277,6 +302,10 @@ function search(query) {
     state.query = query;
     state.base = 0;
     clear_list();
+    if (state.union && !query) {
+        union_hint();
+        return;
+    }
     load_at(0);
 }
 
@@ -285,7 +314,7 @@ function jump(offset) {
     state.query = '';
     clear_list();
     var gen = state.gen;
-    rpc(function (result) {
+    rpc_list(function (result) {
         if (gen !== state.gen) return;
         state.base = (result && result.offset) || 0;
         els.list.scrollTop = 0;
@@ -306,21 +335,38 @@ function navigate(k_id, remember) {
     if (current !== url) {
         els.entry.setAttribute('src', url);
     }
-    mark_current(k_id);
+    mark_current(k_id, state.dict);
 }
 
-function mark_current(k_id) {
+function mark_current(k_id, dictId) {
     var rows = els.list.children;
     var want = String(k_id);
     for (var i = 0; i < rows.length; i++) {
-        if (rows[i].dataset.id === want) {
-            set_active(i);
-            return;
-        }
+        if (rows[i].dataset.id !== want) continue;
+        // Union rows must match the dictionary too, or the same id from another
+        // dictionary would light up.
+        if (rows[i].dataset.dict !== undefined &&
+            parseInt(rows[i].dataset.dict, 10) !== dictId) continue;
+        set_active(i);
+        return;
     }
 }
 
-function pick(k_id) {
+// Union rows can belong to any dictionary: adopt it for the entry pane and the
+// title, but leave the merged list in place.
+function adopt_dict(id) {
+    if (!state.dicts.length || id === state.dict) return;
+    state.dict = id;
+    try { localStorage.setItem('preview.dict', current_dict().name); } catch (e) { }
+    render_dict_button();
+    update_status();
+}
+
+function pick(k_id, dictId) {
+    if (dictId !== undefined && dictId !== null) {
+        var owner = parseInt(dictId, 10);
+        if (!isNaN(owner)) adopt_dict(owner);
+    }
     navigate(k_id, true);
     if (rpc) rpc(function () { }, 'redirect', parseInt(k_id, 10));
     els.query.focus();
@@ -340,7 +386,9 @@ function go_history(delta) {
     if (pos < 0 || pos >= nav.items.length) return;
     nav.pos = pos;
     var entry = nav.items[pos];
-    if (entry.d !== state.dict) switch_dict(entry.d, true);
+    if (entry.d !== state.dict) {
+        if (state.union) adopt_dict(entry.d); else switch_dict(entry.d, true);
+    }
     navigate(entry.k, false);
 }
 
@@ -446,7 +494,40 @@ function pick_active() {
     var rows = els.list.children;
     if (!rows.length) return;
     var index = state.selected < 0 ? 0 : state.selected;
-    pick(rows[index].dataset.id);
+    pick(rows[index].dataset.id, rows[index].dataset.dict);
+}
+
+function dict_name(id) {
+    for (var i = 0; i < state.dicts.length; i++) {
+        if (state.dicts[i].id === id) return state.dicts[i].name;
+    }
+    return '';
+}
+
+function union_hint() {
+    var row = document.createElement('div');
+    row.className = 'word-row hint';
+    row.textContent = '输入关键字，联合查询全部词典';
+    els.list.appendChild(row);
+}
+
+function set_union(on) {
+    on = !!on;
+    if (on === state.union) return;
+    state.union = on;
+    state.listDict = on ? -1 : state.dict;
+    try { localStorage.setItem('preview.union', on ? '1' : '0'); } catch (e) { }
+    if (on) {
+        els.initials.textContent = '';
+    } else {
+        load_initials();
+    }
+    update_status();
+    search(els.query.value.trim());
+}
+
+function toggle_union() {
+    set_union(!state.union);
 }
 
 function set_browse(on) {
@@ -485,6 +566,11 @@ function anchor_fit() {
 function load_initials() {
     state.anchors = [];
     state.anchor_count = 0;
+    if (state.union) {
+        // Anchors jump inside one dictionary; the merged list has no such order.
+        els.initials.textContent = '';
+        return;
+    }
     render_initials();
 }
 
@@ -596,6 +682,11 @@ function bind_events() {
             move_active(-page_step());
             e.preventDefault();
         } else if ((e.key === 'Home' || e.key === 'End') && !els.query.value) {
+            if (state.union) {
+                // The merged list has no first/last entry to jump to.
+                e.preventDefault();
+                return;
+            }
             if (e.key === 'Home') {
                 jump_to_offset(0, false);
             } else {
@@ -652,6 +743,9 @@ function bind_events() {
         } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'v' || e.key === 'V')) {
             e.preventDefault();
             toggle_browse();
+        } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'm' || e.key === 'M')) {
+            e.preventDefault();
+            toggle_union();
         } else if (e.altKey && e.key === 'ArrowLeft') {
             e.preventDefault();
             go_history(-1);
@@ -672,8 +766,8 @@ function bind_events() {
 
     els.list.addEventListener('click', function (e) {
         var row = e.target.closest('.word-row');
-        if (!row) return;
-        pick(row.dataset.id);
+        if (!row || !row.dataset.id) return;
+        pick(row.dataset.id, row.dataset.dict);
     });
 
     els.list.addEventListener('scroll', function () {
@@ -736,6 +830,7 @@ function update_status() {
     if (state.dicts.length > 1) {
         text += ' (' + (state.dict + 1) + '/' + state.dicts.length + ')';
     }
+    if (state.union) text += ' · 联合查词';
     if (state.browse) text += ' · 浏览模式';
     els.status.textContent = text;
 }
@@ -748,20 +843,34 @@ function render_dict_button() {
 }
 
 function switch_dict(id, keepEntry) {
-    if (!state.dicts.length || id === state.dict) return;
+    if (!state.dicts.length) return;
+    if (id === state.dict) {
+        // Asking for the dictionary the entry already shows still means "stop
+        // merging": Alt+1 twice and Ctrl+P re-picking both land here.
+        if (state.union) set_union(false);
+        return;
+    }
     if (!current_dict()) return;
     var known = false;
     for (var i = 0; i < state.dicts.length; i++) {
         if (state.dicts[i].id === id) known = true;
     }
     if (!known) return;
-    dictStates[state.dict] = {
-        query: state.query,
-        base: state.base,
-        selected: state.selected,
-        k_id: state.k_id,
-        scroll: els.list.scrollTop
-    };
+    // An explicit switch leaves union mode; the merged list is not a
+    // dictionary's own sidebar, so it is never snapshotted.
+    if (state.union) {
+        state.union = false;
+        state.listDict = id;
+        try { localStorage.setItem('preview.union', '0'); } catch (e) { }
+    } else {
+        dictStates[state.dict] = {
+            query: state.query,
+            base: state.base,
+            selected: state.selected,
+            k_id: state.k_id,
+            scroll: els.list.scrollTop
+        };
+    }
     state.dict = id;
     try { localStorage.setItem('preview.dict', current_dict().name); } catch (e) { }
     render_dict_button();
@@ -937,7 +1046,14 @@ function load_status() {
             if (!state.dicts.length) return;
             var saved = saved_dict_id();
             if (saved !== state.dict) {
-                switch_dict(saved);
+                if (state.union) {
+                    // Keep the merged list; only the entry dictionary moves.
+                    state.dict = saved;
+                    render_dict_button();
+                    update_status();
+                } else {
+                    switch_dict(saved);
+                }
             } else {
                 update_status();
                 render_dict_button();
@@ -965,6 +1081,8 @@ window.addEventListener('DOMContentLoaded', function () {
 
     state.desc = localStorage.getItem('preview.desc') === '1';
     state.browse = localStorage.getItem('preview.browse') === '1';
+    state.union = localStorage.getItem('preview.union') === '1';
+    state.listDict = state.union ? -1 : state.dict;
     els.sortBtn.textContent = state.desc ? '↓' : '↑';
     els.sortBtn.title = state.desc ? '当前倒序，点击切正序' : '当前正序，点击切倒序';
 

@@ -260,6 +260,21 @@ body {
     border-left-color: var(--accent);
 }
 
+.word-row .word-dict {
+    float: right;
+    max-width: 45%;
+    margin-left: 8px;
+    overflow: hidden;
+    color: var(--muted);
+    font-size: 11px;
+    text-overflow: ellipsis;
+}
+
+.word-row.hint {
+    color: var(--muted);
+    cursor: default;
+}
+
 .word-row mark {
     background: #fff1a8;
     color: inherit;
