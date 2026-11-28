@@ -38,9 +38,16 @@ var state = {
     anchor_want: 0,
     pendingMove: 0,
     k_id: null,
-    // Alt+A: Chinese description lookup. One object, so mode and progress can
-    // never disagree; seq invalidates streams a newer request has replaced.
-    ai: { mode: false, status: 'idle', items: [], seq: 0, ctrl: null, firstAt: 0 }
+    // Right-hand chat panel. messages are {role, text, tools, citations};
+    // seq invalidates callbacks from a superseded or aborted request.
+    ai: {
+        open: false,
+        messages: [],
+        status: 'idle',
+        ctrl: null,
+        citations: [],
+        seq: 0
+    }
 };
 
 // Sidebar snapshot per dictionary id, restored when switching back.
@@ -370,9 +377,9 @@ function mark_current(k_id, dictId) {
 function adopt_dict(id) {
     if (!state.dicts.length || id === state.dict) return;
     state.dict = id;
-    // The sidebar source must follow the newly adopted dictionary: otherwise a
-    // later search (e.g. leaving AI mode) lists the old dictionary's words
-    // while the status bar names this one. A merged list stays merged.
+    // The sidebar source must follow the newly adopted dictionary: otherwise
+    // a later search lists the old dictionary's words while the status bar
+    // names this one. A merged list stays merged.
     if (!state.union) state.listDict = id;
     try { localStorage.setItem('preview.dict', current_dict().name); } catch (e) { }
     render_dict_button();
@@ -566,135 +573,271 @@ function set_order(desc) {
     search(els.query.value.trim());
 }
 
-// ------------------------------------------------------------------ ai lookup
+// ------------------------------------------------------------------ ai panel
 
-// Alt+A asks the server to turn a Chinese description into English candidates.
-// The reply is an event stream: each candidate is appended the moment it
-// parses, so the first hit is on screen long before the model finishes.
-var aiSavedQuery = '';   // query the normal sidebar had before Alt+A
-var aiElapsed = 0;       // ms from submit to done, for the status bar
-var aiNote = '';         // transient status override, e.g. 已复制
-var aiNoteTimer = null;
+// Independent chat column on the right. The sidebar keeps its own search and
+// list; nothing here reads or writes state.query. The server is stateless, so
+// the client owns history: at most AI_HISTORY messages are sent and kept.
+var AI_HISTORY = 8;
+var AI_WIDTH_DEFAULT = 380;
+var AI_WIDTH_MIN = 320;
+var AI_WIDTH_MAX = 560;
 
-function ai_status_text() {
-    if (aiNote) return 'AI 查词 · ' + aiNote;
-    if (state.ai.status === 'loading') return 'AI 查词 · 查询中…（Esc 中止）';
-    if (state.ai.status === 'done') {
-        return 'AI 查词 · ' + state.ai.items.length + ' 条候选 · ' + aiElapsed + ' ms';
-    }
-    if (state.ai.status === 'error') return 'AI 查词 · 出错，按 Enter 重试';
-    return 'AI 查词 · 输入中文描述，Enter 查询';
+// Nodes of the assistant message currently receiving stream events.
+var aiRefs = null;
+
+var AI_TOOL_LABEL = {
+    list_dictionaries: '词典列表',
+    search_words: '搜索词头',
+    get_entry: '读取词条',
+    lookup_word: '查词'
+};
+
+function ai_running() {
+    var s = state.ai.status;
+    return s === 'thinking' || s === 'tools' || s === 'streaming';
 }
 
-function ai_paint_status() {
-    els.status.textContent = ai_status_text();
+function ai_paint_state() {
+    var text = '';
+    if (state.ai.status === 'thinking') text = '正在思考…';
+    else if (state.ai.status === 'tools') text = '正在查词典…';
+    else if (state.ai.status === 'streaming') text = '正在回答…（Esc 停止）';
+    else if (state.ai.status === 'stopped') text = '已停止';
+    else if (state.ai.status === 'error') text = '出错了';
+    els.aiState.textContent = text;
+    els.aiState.hidden = !text;
+    els.aiStop.hidden = !ai_running();
 }
 
-function ai_flash(text) {
-    aiNote = text;
-    ai_paint_status();
-    clearTimeout(aiNoteTimer);
-    aiNoteTimer = setTimeout(function () {
-        aiNote = '';
-        ai_paint_status();
-    }, 1400);
+function ai_set_status(status) {
+    state.ai.status = status;
+    ai_paint_state();
 }
 
-// Bump seq first: every callback checks it, so an aborted or superseded stream
-// can no longer touch the list or the status bar.
+// Abort first, then bump seq: late callbacks from the old stream compare
+// against the new value and drop out.
 function ai_abort() {
-    state.ai.seq++;
     if (state.ai.ctrl) {
         try { state.ai.ctrl.abort(); } catch (e) { }
         state.ai.ctrl = null;
     }
+    state.ai.seq++;
     return state.ai.seq;
 }
 
-function ai_hint(text, cls) {
+function ai_stop() {
+    if (!ai_running()) return;
+    ai_abort();
+    ai_set_status('stopped');
+    if (aiRefs) ai_note(aiRefs.msg, '已停止', '');
+    ai_scroll(false);
+}
+
+function ai_scroll(force) {
+    var log = els.aiLog;
+    var near = log.scrollHeight - log.scrollTop - log.clientHeight < 40;
+    if (force || near) log.scrollTop = log.scrollHeight;
+}
+
+function ai_note(parent, text, cls) {
     var row = document.createElement('div');
-    row.className = cls ? 'word-row hint ' + cls : 'word-row hint';
+    row.className = cls ? 'ai-hint ' + cls : 'ai-hint';
     row.textContent = text;     // model text is never HTML
-    els.list.appendChild(row);
+    parent.appendChild(row);
     return row;
 }
 
-function ai_row(item) {
+function ai_remove_empty() {
+    var box = document.getElementById('ai-empty');
+    if (box && box.parentNode) box.parentNode.removeChild(box);
+}
+
+function ai_suggestion(text) {
+    var btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'ai-sug';
+    btn.textContent = text;
+    btn.addEventListener('click', function () {
+        els.aiInput.value = text;
+        els.aiInput.focus();
+        ai_autosize();
+    });
+    return btn;
+}
+
+function ai_render_empty() {
+    ai_remove_empty();
+    var box = document.createElement('div');
+    box.id = 'ai-empty';
+    var lead = document.createElement('div');
+    lead.textContent = '问词义、用法，或让 AI 查当前词典。';
+    box.appendChild(lead);
+    var sugs = document.createElement('div');
+    sugs.className = 'ai-sugs';
+    ['Dutch oven 是什么意思？',
+        '这个词在词典里怎么解释？',
+        '给我两个近义词和例句。'].forEach(function (text) {
+            sugs.appendChild(ai_suggestion(text));
+        });
+    box.appendChild(sugs);
+    els.aiLog.appendChild(box);
+}
+
+// Append a message object. For the assistant the child nodes are kept in
+// aiRefs so later events grow the same bubble instead of adding new rows.
+function ai_append_message(msg) {
+    ai_remove_empty();
+    var el = document.createElement('div');
+    el.className = 'ai-msg ' + msg.role;
+    if (msg.role === 'user') {
+        el.textContent = msg.text;
+        els.aiLog.appendChild(el);
+        ai_scroll(true);
+        return el;
+    }
+    var tools = document.createElement('div');
+    tools.className = 'ai-tools';
+    var text = document.createElement('div');
+    text.className = 'ai-text';
+    var cites = document.createElement('div');
+    cites.className = 'ai-cites';
+    el.appendChild(tools);
+    el.appendChild(text);
+    el.appendChild(cites);
+    els.aiLog.appendChild(el);
+    var node = document.createTextNode('');
+    text.appendChild(node);
+    aiRefs = { msg: el, toolsEl: tools, textEl: text, citesEl: cites, textNode: node };
+    ai_scroll(true);
+    return el;
+}
+
+function ai_tool_text(payload) {
+    var label = AI_TOOL_LABEL[payload.name] || payload.name || '工具';
+    if (payload.summary) return label + ' · ' + payload.summary;
+    var args = payload.args && typeof payload.args === 'object' ? payload.args : {};
+    var bits = [];
+    if (args.query !== undefined) bits.push(String(args.query));
+    if (args.word !== undefined) bits.push(String(args.word));
+    if (args.k_id !== undefined) bits.push('#' + args.k_id);
+    return label + (bits.length ? ' · ' + bits.join(' · ') : '');
+}
+
+function ai_append_tool(payload) {
+    if (!aiRefs) return;
     var row = document.createElement('div');
-    row.className = 'word-row ai';
-    row.dataset.word = item.word;
-    // dict and k_id are both integers when the word exists in a dictionary,
-    // both null otherwise. Only a hit row is clickable as an entry.
-    if (item.dict !== null && item.dict !== undefined) {
-        row.dataset.dict = item.dict;
-        row.dataset.id = item.k_id;
-        var tag = document.createElement('span');
-        tag.className = 'word-dict';
-        tag.textContent = dict_name(item.dict) || ('#' + item.dict);
-        row.appendChild(tag);
+    row.className = payload.status === 'error' ? 'ai-tool err' : 'ai-tool';
+    row.dataset.name = payload.name || '';
+    row.dataset.status = payload.status || 'ok';
+    var text = ai_tool_text(payload);
+    row.textContent = text;
+    row.title = text;
+    aiRefs.toolsEl.appendChild(row);
+    var m = state.ai.messages[state.ai.messages.length - 1];
+    if (m && m.role === 'assistant') {
+        m.tools.push({ name: payload.name || '', status: payload.status || 'ok', text: text });
     }
-    var word = document.createElement('span');
-    word.className = 'word-text';
-    word.textContent = item.word;
-    row.appendChild(word);
-    var gloss = document.createElement('span');
-    gloss.className = 'word-gloss';
-    gloss.textContent = item.gloss;
-    row.appendChild(gloss);
-    return row;
+    ai_scroll(false);
 }
 
-function ai_append(item) {
-    els.list.appendChild(ai_row(item));
-    state.ai.items.push(item);
-    if (!state.ai.firstAt) {
-        state.ai.firstAt = performance.now();
-        if (window.performance && performance.mark) performance.mark('ai:first-row');
+function ai_cite_seen(cites, c) {
+    for (var i = 0; i < cites.length; i++) {
+        if (cites[i].dict === c.dict && cites[i].k_id === c.k_id) return true;
     }
+    return false;
 }
 
-function ai_error(message) {
-    state.ai.status = 'error';
-    aiElapsed = 0;
-    aiNote = '';
-    ai_hint(message, 'ai-error');
-    ai_paint_status();
-}
-
-function ai_finish(seq, t0) {
-    // A newer request (or Esc) owns the list now; a late done must not win.
-    if (seq !== state.ai.seq) return;
-    state.ai.ctrl = null;
-    if (state.ai.status === 'error') return;
-    state.ai.status = 'done';
-    aiElapsed = Math.round(performance.now() - t0);
-    if (window.performance && performance.mark) performance.mark('ai:done');
-    if (!state.ai.items.length) {
-        ai_hint('没有候选，换个描述再试');
+function ai_append_citation(payload) {
+    if (!aiRefs) return;
+    if (typeof payload.dict !== 'number' || typeof payload.k_id !== 'number') return;
+    var c = {
+        dict: payload.dict,
+        k_id: payload.k_id,
+        word: typeof payload.word === 'string' ? payload.word : '',
+        name: typeof payload.name === 'string' ? payload.name : ''
+    };
+    var m = state.ai.messages[state.ai.messages.length - 1];
+    if (m && m.role === 'assistant') {
+        if (ai_cite_seen(m.citations, c)) return;
+        m.citations.push(c);
     }
-    ai_paint_status();
+    if (!ai_cite_seen(state.ai.citations, c)) state.ai.citations.push(c);
+    var chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'ai-cite';
+    chip.dataset.dict = c.dict;
+    chip.dataset.kId = c.k_id;
+    chip.dataset.word = c.word;
+    chip.textContent = c.word || ('#' + c.k_id);
+    chip.title = (c.name ? c.name + ' · ' : '') + chip.textContent;
+    chip.addEventListener('click', function () {
+        pick(c.k_id, c.dict);   // opens the entry in the middle pane
+        els.aiInput.focus();
+    });
+    aiRefs.citesEl.appendChild(chip);
+    ai_scroll(false);
 }
 
 function ai_http_message(status) {
-    if (status === 503) return 'AI 查词未配置：需设置 PREV_AI_URL 与 PREV_AI_MODEL';
-    if (status === 400) return '描述长度需为 1–200 字';
+    if (status === 503) return 'AI 未配置：需设置 PREV_AI_URL 与 PREV_AI_MODEL';
+    if (status === 400) return '请求内容不合法';
     if (status === 502) return 'provider 连不上，稍后重试';
-    return '查询失败（HTTP ' + status + '）';
+    if (status === 429) return '并发已满，稍后再试';
+    return '请求失败（HTTP ' + status + '）';
+}
+
+function ai_open(focus) {
+    state.ai.open = true;
+    document.body.classList.add('ai-open');
+    els.aiBtn.setAttribute('aria-expanded', 'true');
+    if (!els.aiLog.children.length) ai_render_empty();
+    if (focus !== false) els.aiInput.focus();
+}
+
+function ai_close() {
+    state.ai.open = false;
+    document.body.classList.remove('ai-open');
+    els.aiBtn.setAttribute('aria-expanded', 'false');
+    els.query.focus();
+}
+
+function ai_toggle() {
+    if (state.ai.open) ai_close(); else ai_open(true);
+}
+
+function ai_reset() {
+    ai_abort();
+    state.ai.messages = [];
+    state.ai.citations = [];
+    aiRefs = null;
+    els.aiLog.textContent = '';
+    els.aiInput.value = '';
+    ai_autosize();
+    ai_set_status('idle');
+    ai_render_empty();
+}
+
+function ai_autosize() {
+    els.aiInput.style.height = 'auto';
+    els.aiInput.style.height =
+        Math.min(140, Math.max(54, els.aiInput.scrollHeight + 2)) + 'px';
 }
 
 // Drain every complete event block from the buffer and keep the partial tail.
-function ai_feed(buf, seq, t0) {
+function ai_feed(buf, seq) {
     for (; ;) {
         var at = buf.search(/\r?\n\r?\n/);
         if (at < 0) return buf;
         var block = buf.slice(0, at);
         var gap = buf.slice(at).match(/^\r?\n\r?\n/);
         buf = buf.slice(at + (gap ? gap[0].length : 2));
-        ai_block(block, seq, t0);
+        ai_block(block, seq);
     }
 }
 
-function ai_block(block, seq, t0) {
+function ai_block(block, seq) {
+    if (seq !== state.ai.seq) return;
     var event = 'message';
     var data = [];
     block.split(/\r?\n/).forEach(function (line) {
@@ -710,32 +853,68 @@ function ai_block(block, seq, t0) {
     var payload;
     // A half-written data line is junk, not a reason to drop the stream.
     try { payload = JSON.parse(data.join('\n')); } catch (e) { return; }
-    if (event === 'candidate') {
-        if (typeof payload.word !== 'string' || !payload.word) return;
-        if (typeof payload.gloss !== 'string') return;
-        ai_append({
-            word: payload.word,
-            gloss: payload.gloss,
-            dict: typeof payload.dict === 'number' ? payload.dict : null,
-            k_id: typeof payload.k_id === 'number' ? payload.k_id : null
-        });
-    } else if (event === 'done') {
-        ai_finish(seq, t0);
-    } else if (event === 'error') {
-        if (state.ai.status === 'loading') {
-            ai_error(payload && payload.message ? '查询失败：' + payload.message : '查询失败');
-        }
+    if (!payload || typeof payload !== 'object') return;
+
+    if (event === 'status') {
+        // Advisory only: the client never relies on its order.
+        if (payload.phase === 'thinking') ai_set_status('thinking');
+        else if (payload.phase === 'tools' || payload.phase === 'tool') ai_set_status('tools');
+        return;
+    }
+    if (event === 'tool') {
+        ai_append_tool(payload);
+        if (state.ai.status === 'thinking') ai_set_status('tools');
+        return;
+    }
+    if (event === 'delta') {
+        if (typeof payload.text !== 'string' || !payload.text || !aiRefs) return;
+        aiRefs.textNode.appendData(payload.text);
+        var m = state.ai.messages[state.ai.messages.length - 1];
+        if (m && m.role === 'assistant') m.text += payload.text;
+        if (state.ai.status !== 'streaming') ai_set_status('streaming');
+        ai_scroll(false);
+        return;
+    }
+    if (event === 'citation') {
+        ai_append_citation(payload);
+        return;
+    }
+    if (event === 'done') {
+        ai_finish(seq);
+        return;
+    }
+    if (event === 'error') {
+        // Keep the text and citations that already arrived.
+        ai_fail(seq, payload.message ? '回答中断：' + payload.message : '回答中断');
     }
 }
 
-function ai_read(resp, seq, t0) {
+function ai_finish(seq) {
+    if (seq !== state.ai.seq) return;
+    state.ai.ctrl = null;
+    if (ai_running()) ai_set_status('done');
+    if (aiRefs && !aiRefs.textNode.data && !aiRefs.toolsEl.children.length) {
+        ai_note(aiRefs.msg, '没有返回内容', '');
+    }
+    ai_scroll(false);
+}
+
+function ai_fail(seq, message) {
+    if (seq !== state.ai.seq) return;
+    state.ai.ctrl = null;
+    ai_set_status('error');
+    if (aiRefs) ai_note(aiRefs.msg, message, 'err');
+    ai_scroll(false);
+}
+
+function ai_stream(resp, seq) {
     if (!resp.body || !resp.body.getReader) {
         // No streaming body: the whole reply is still a valid event stream.
         return resp.text().then(function (text) {
             if (seq !== state.ai.seq) return;
-            var rest = ai_feed(text, seq, t0);
-            if (rest.trim()) ai_block(rest, seq, t0);
-            ai_finish(seq, t0);
+            var rest = ai_feed(text, seq);
+            if (rest.trim()) ai_block(rest, seq);
+            ai_finish(seq);
         });
     }
     var reader = resp.body.getReader();
@@ -749,143 +928,141 @@ function ai_read(resp, seq, t0) {
             }
             if (chunk.done) {
                 buf += decoder.decode();
-                buf = ai_feed(buf, seq, t0);
-                if (buf.trim()) ai_block(buf, seq, t0);
-                ai_finish(seq, t0);
+                buf = ai_feed(buf, seq);
+                if (buf.trim()) ai_block(buf, seq);
+                ai_finish(seq);
                 return;
             }
             buf += decoder.decode(chunk.value, { stream: true });
-            buf = ai_feed(buf, seq, t0);
+            buf = ai_feed(buf, seq);
             return pump();
         });
     }
     return pump();
 }
 
-function ai_submit() {
-    var q = els.query.value.trim();
-    if (!q) {
-        ai_flash('请输入描述');
-        return;
+// Messages as the frozen contract wants them: user/assistant only, plain
+// content, newest AI_HISTORY entries, no empty assistant placeholder.
+function ai_payload() {
+    var msgs = state.ai.messages;
+    var out = [];
+    var start = Math.max(0, msgs.length - AI_HISTORY);
+    for (var i = start; i < msgs.length; i++) {
+        var m = msgs[i];
+        if (m.role !== 'user' && m.role !== 'assistant') continue;
+        var text = (m.text || '').trim();
+        if (!text) continue;
+        out.push({ role: m.role, content: text });
     }
-    if (q.length > 200) {
-        ai_flash('描述最长 200 字');
-        return;
-    }
+    return out;
+}
+
+function ai_send() {
+    if (ai_running()) return;
+    var text = els.aiInput.value.trim();
+    if (!text) return;
     var seq = ai_abort();
     var ctrl = new AbortController();
     state.ai.ctrl = ctrl;
-    state.ai.status = 'loading';
-    state.ai.items = [];
-    state.ai.firstAt = 0;
-    aiElapsed = 0;
-    aiNote = '';
-    clear_list();
-    ai_paint_status();
-    // Benchmarks read these marks; one entry per name so a later run cleanly
-    // replaces the previous one.
-    var t0 = performance.now();
-    if (window.performance && performance.mark) {
-        performance.clearMarks('ai:submit');
-        performance.clearMarks('ai:first-row');
-        performance.clearMarks('ai:done');
-        performance.mark('ai:submit');
+    els.aiInput.value = '';
+    ai_autosize();
+
+    var user = { role: 'user', text: text };
+    state.ai.messages.push(user);
+    ai_append_message(user);
+
+    // Built before the empty assistant placeholder exists, so the payload ends
+    // on the user turn the contract requires.
+    var payload = { messages: ai_payload() };
+    if (state.k_id !== null) payload.active = { dict: state.dict, k_id: state.k_id };
+
+    var reply = { role: 'assistant', text: '', tools: [], citations: [] };
+    state.ai.messages.push(reply);
+    if (state.ai.messages.length > AI_HISTORY) {
+        state.ai.messages = state.ai.messages.slice(-AI_HISTORY);
     }
-    fetch(mount('/api/ai/find'), {
+    ai_append_message(reply);
+    ai_set_status('thinking');
+
+    fetch(mount('/api/ai/chat'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ q: q }),
+        body: JSON.stringify(payload),
         signal: ctrl.signal
     }).then(function (resp) {
         if (seq !== state.ai.seq) return;
         if (!resp.ok) {
-            ai_error(ai_http_message(resp.status));
+            ai_fail(seq, ai_http_message(resp.status));
             return;
         }
-        return ai_read(resp, seq, t0);
+        return ai_stream(resp, seq);
     }).catch(function (err) {
         if (seq !== state.ai.seq) return;
         if (err && err.name === 'AbortError') return;
-        state.ai.ctrl = null;
-        ai_error('查询失败：' + ((err && err.message) || '网络错误'));
+        ai_fail(seq, '连接失败：' + ((err && err.message) || '网络错误'));
     });
 }
 
-function ai_enabled(on) {
-    on = !!on;
-    if (on === state.ai.mode) return;
-    if (on) {
-        aiSavedQuery = els.query.value;
-        state.ai.mode = true;
-        state.ai.status = 'idle';
-        state.ai.items = [];
-        state.ai.firstAt = 0;
-        aiNote = '';
-        clear_list();
-        ai_hint('描述你想表达的意思，按 Enter 查询英文');
-        document.body.classList.add('ai-mode');
-        els.query.value = '';
-        els.query.placeholder = '中文描述，如：在被窝里放屁';
-        ai_paint_status();
-        els.query.focus();
-        return;
+function set_ai_width(px, persist) {
+    var width = Math.min(AI_WIDTH_MAX, Math.max(AI_WIDTH_MIN, Math.round(px)));
+    document.documentElement.style.setProperty('--ai-width', width + 'px');
+    if (persist) {
+        try { localStorage.setItem('preview.aiWidth', String(width)); } catch (e) { }
     }
-    ai_abort();
-    state.ai.mode = false;
-    state.ai.status = 'idle';
-    state.ai.items = [];
-    state.ai.firstAt = 0;
-    aiNote = '';
-    document.body.classList.remove('ai-mode');
-    els.query.placeholder = '';
-    // Back to the plain sidebar: original query word, original list.
-    els.query.value = aiSavedQuery;
-    state.query = aiSavedQuery.trim();
-    update_status();
-    search(state.query);
-    els.query.focus();
+    return width;
 }
 
-function toggle_ai() {
-    ai_enabled(!state.ai.mode);
+function bind_ai_split() {
+    var dragging = false;
+    els.aiSplit.addEventListener('pointerdown', function (e) {
+        if (window.innerWidth < 1000) return;   // the drawer has a fixed width
+        dragging = true;
+        els.aiSplit.classList.add('dragging');
+        els.aiSplit.setPointerCapture(e.pointerId);
+        els.entry.style.pointerEvents = 'none';
+        e.preventDefault();
+    });
+    els.aiSplit.addEventListener('pointermove', function (e) {
+        if (!dragging) return;
+        set_ai_width(window.innerWidth - e.clientX, false);
+    });
+    function stop() {
+        if (!dragging) return;
+        dragging = false;
+        els.aiSplit.classList.remove('dragging');
+        els.entry.style.pointerEvents = '';
+        set_ai_width(els.aiPanel.getBoundingClientRect().width, true);
+    }
+    els.aiSplit.addEventListener('pointerup', stop);
+    els.aiSplit.addEventListener('pointercancel', stop);
+    els.aiSplit.addEventListener('dblclick', function () {
+        set_ai_width(AI_WIDTH_DEFAULT, true);
+    });
 }
 
-function ai_copy(text) {
-    if (!text) return;
-    function done() {
-        ai_flash('已复制');
-        els.query.focus();
-    }
-    function fallback() {
-        // navigator.clipboard needs a secure context and a focused document;
-        // the hidden textarea keeps the copy path working without either.
-        var area = document.createElement('textarea');
-        area.value = text;
-        area.setAttribute('readonly', '');
-        area.style.position = 'fixed';
-        area.style.top = '-1000px';
-        document.body.appendChild(area);
-        area.select();
-        var ok = false;
-        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
-        document.body.removeChild(area);
-        if (ok) done(); else ai_flash('复制失败');
-    }
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(done, fallback);
-        return;
-    }
-    fallback();
-}
-
-// A dictionary hit opens the entry and leaves the AI list in place; a miss
-// copies the English so the answer is still usable outside prev.
-function ai_click(row) {
-    if (row.dataset.dict !== undefined && row.dataset.id !== undefined) {
-        pick(row.dataset.id, row.dataset.dict);
-        return;
-    }
-    ai_copy(row.dataset.word);
+function bind_ai_panel() {
+    els.aiBtn.addEventListener('click', ai_toggle);
+    els.aiClose.addEventListener('click', ai_close);
+    els.aiScrim.addEventListener('click', ai_close);
+    els.aiNew.addEventListener('click', function () {
+        ai_reset();
+        els.aiInput.focus();
+    });
+    els.aiSend.addEventListener('click', ai_send);
+    els.aiStop.addEventListener('click', ai_stop);
+    els.aiInput.addEventListener('input', ai_autosize);
+    els.aiInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && !e.shiftKey) {
+            if (e.isComposing) return;   // IME candidate pick, not a send
+            e.preventDefault();
+            ai_send();
+        } else if (e.key === 'Escape') {
+            // Stop first: one Esc must not also collapse the panel.
+            e.preventDefault();
+            e.stopPropagation();
+            if (ai_running()) ai_stop(); else ai_close();
+        }
+    });
 }
 
 // ------------------------------------------------------------------ initials
@@ -995,8 +1172,6 @@ function bind_splitter() {
 function bind_events() {
     var timer = null;
     els.query.addEventListener('input', function () {
-        // AI 模式只在 Enter 时发请求，键击不产生任何流量。
-        if (state.ai.mode) return;
         clearTimeout(timer);
         timer = setTimeout(function () {
             search(els.query.value.trim());
@@ -1004,26 +1179,6 @@ function bind_events() {
     });
 
     els.query.addEventListener('keydown', function (e) {
-        if (state.ai.mode) {
-            // 输入法组词期间的 Enter 是选词，不是提交。
-            if (e.key === 'Enter') {
-                if (e.isComposing) return;
-                e.preventDefault();
-                ai_submit();
-                return;
-            }
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                ai_enabled(false);
-                return;
-            }
-            // 候选行不参与普通列表的键盘导航。
-            if (e.key === 'ArrowDown' || e.key === 'ArrowUp' ||
-                e.key === 'PageDown' || e.key === 'PageUp') {
-                e.preventDefault();
-            }
-            return;
-        }
         if (e.key === 'ArrowDown') {
             move_active(1);
             e.preventDefault();
@@ -1081,14 +1236,20 @@ function bind_events() {
                 }
             }
         }
-        // Esc leaves AI mode even when the caret is not in the search box
-        // (clicking a candidate row keeps focus there, but a stray click does
-        // not): abort the stream and bring the normal list back.
-        if (state.ai.mode && e.key === 'Escape' && els.dictPop.hidden &&
-            document.activeElement !== els.query) {
+        // Esc stops a running answer wherever the caret is; a second Esc with
+        // the panel focused collapses it (the drawer on narrow screens).
+        if (e.key === 'Escape' && els.dictPop.hidden && ai_running()) {
             e.preventDefault();
-            ai_enabled(false);
+            ai_stop();
             return;
+        }
+        if (e.key === 'Escape' && els.dictPop.hidden && state.ai.open) {
+            var caret = document.activeElement;
+            if (!is_text_field(caret) || els.aiPanel.contains(caret)) {
+                e.preventDefault();
+                ai_close();
+                return;
+            }
         }
         // Some browsers/extensions refuse programmatic focus; typing while
         // no text field has the caret must still search, like a dictionary.
@@ -1119,7 +1280,7 @@ function bind_events() {
             toggle_union();
         } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'a' || e.key === 'A')) {
             e.preventDefault();
-            toggle_ai();
+            ai_open(true);   // open the panel and put the caret in the textarea
         } else if (e.altKey && e.key === 'ArrowLeft') {
             e.preventDefault();
             go_history(-1);
@@ -1141,16 +1302,11 @@ function bind_events() {
     els.list.addEventListener('click', function (e) {
         var row = e.target.closest('.word-row');
         if (!row) return;
-        if (state.ai.mode) {
-            if (row.classList.contains('ai')) ai_click(row);
-            return;
-        }
         if (!row.dataset.id) return;
         pick(row.dataset.id, row.dataset.dict);
     });
 
     els.list.addEventListener('scroll', function () {
-        if (state.ai.mode) return;   // no paging in the AI list
         if (els.list.scrollTop + els.list.clientHeight >= els.list.scrollHeight - 48) {
             load_more();
         } else if (els.list.scrollTop <= 4) {
@@ -1203,10 +1359,6 @@ function saved_dict_id() {
 }
 
 function update_status() {
-    if (state.ai.mode) {
-        ai_paint_status();
-        return;
-    }
     var d = current_dict();
     if (!d) return;
     state.total = d.count;
@@ -1467,9 +1619,22 @@ window.addEventListener('DOMContentLoaded', function () {
     els.dictPop = document.getElementById('dict-pop');
     els.dictFilter = document.getElementById('dict-filter');
     els.dictList = document.getElementById('dict-list');
+    els.aiPanel = document.getElementById('ai-panel');
+    els.aiBtn = document.getElementById('ai-btn');
+    els.aiLog = document.getElementById('ai-log');
+    els.aiState = document.getElementById('ai-state');
+    els.aiInput = document.getElementById('ai-input');
+    els.aiSend = document.getElementById('ai-send');
+    els.aiStop = document.getElementById('ai-stop');
+    els.aiNew = document.getElementById('ai-new');
+    els.aiClose = document.getElementById('ai-close');
+    els.aiSplit = document.getElementById('ai-split');
+    els.aiScrim = document.getElementById('ai-scrim');
 
     var savedWidth = parseInt(localStorage.getItem('preview.sidebarWidth'), 10);
     set_width(savedWidth > 0 ? savedWidth : DEFAULT_WIDTH, false);
+    var savedAiWidth = parseInt(localStorage.getItem('preview.aiWidth'), 10);
+    set_ai_width(savedAiWidth > 0 ? savedAiWidth : AI_WIDTH_DEFAULT, false);
 
     state.desc = localStorage.getItem('preview.desc') === '1';
     state.browse = localStorage.getItem('preview.browse') === '1';
@@ -1481,9 +1646,15 @@ window.addEventListener('DOMContentLoaded', function () {
 
     bind_events();
     bind_splitter();
+    bind_ai_split();
+    bind_ai_panel();
     bind_dict_picker();
     bind_ws();
     load_status();
+    // The chat panel is a permanent third column: open from the start, but do
+    // not steal the initial focus from the search box.
+    ai_reset();
+    ai_open(false);
     // GoldenDict-style: the whole headword list is browsable before typing.
     search('');
     // Surfingkeys (and similar tools) blur editable elements that were not
@@ -1493,12 +1664,13 @@ window.addEventListener('DOMContentLoaded', function () {
     els.query.focus();
     setTimeout(function () { els.query.focus(); }, 0);
     // One real gesture is enough to let the caret into the search box even
-    // when the browser refuses page-load focus.
+    // when the browser refuses page-load focus. Never steal a caret that is
+    // already in a text field (the chat textarea is one too).
     (function arm() {
         function once() {
             document.removeEventListener('pointerdown', once, true);
             document.removeEventListener('keydown', once, true);
-            if (els.dictPop.hidden && document.activeElement !== els.query) {
+            if (els.dictPop.hidden && !is_text_field(document.activeElement)) {
                 els.query.focus();
             }
         }
