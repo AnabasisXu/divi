@@ -23,6 +23,8 @@ Only the Python standard library is required for `corpus` and `run`.
 import argparse
 import base64
 import hashlib
+import http.client as http_client
+import http.server as http_server
 import io
 import json
 import os
@@ -36,6 +38,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -71,8 +74,8 @@ CORPUS_LARGE = {
     "bigdict/bigdict.mdx": "/data/dicts/英汉大3/bigdict.mdx",
 }
 
-SUITES = ["cli", "parse", "http", "ws", "reload", "multi", "perf", "ui"]
-DEFAULT_SUITES = ["cli", "parse", "http", "ws", "reload", "multi"]
+SUITES = ["cli", "parse", "http", "ws", "reload", "multi", "perf", "ai", "aiui", "ui"]
+DEFAULT_SUITES = ["cli", "parse", "http", "ws", "reload", "multi", "ai"]
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -285,6 +288,8 @@ class Server:
         cmd += self.extra
         env = os.environ.copy()
         env.pop("PREVIEW_BASE", None)
+        for key in ("PREV_AI_URL", "PREV_AI_MODEL", "PREV_AI_KEY"):
+            env.pop(key, None)
         if self.env:
             env.update(self.env)
         self.cmd = cmd
@@ -1124,6 +1129,486 @@ def perf_run(ctx, path, name, budget_start, budget_item):
         srv.stop()
 
 
+# ------------------------------------------------------------------ ai suite
+
+
+AI_DESCRIPTION = "在被子里放屁，还把被子盖住"
+AI_STUB_LINES = [
+    {"word": "Dutch oven", "gloss": "在被窝里放屁后把被子捂紧"},
+    {"word": "sop up", "gloss": "用面包把盘里的汤汁擦干净"},
+    {"word": "petrichor", "gloss": "雨后泥土的气味"},
+    {"word": "say the opposite", "gloss": "故意反着说"},
+    {"word": "talk over each other", "gloss": "抢着说话"},
+]
+
+
+def ai_chunk(content):
+    return {
+        "id": "chatcmpl-stub",
+        "object": "chat.completion.chunk",
+        "created": int(time.time()),
+        "model": "stub",
+        "choices": [{"index": 0, "delta": {"content": content}, "finish_reason": None}],
+    }
+
+
+class AiStub:
+    """Threaded OpenAI-compatible SSE provider for /api/ai/find tests.
+
+    normal: one NDJSON candidate per content chunk, `first_delay` after the
+            request and `gap` apart, then a finish chunk and [DONE].
+    500:    the request itself fails with a 500 and a JSON error body.
+    hang:   the SSE response opens and never writes.
+    """
+
+    def __init__(self, first_delay=0.05, gap=0.08, lines=None, mode="normal", hang=30.0):
+        self.first_delay = first_delay
+        self.gap = gap
+        self.lines = [dict(x) for x in (lines if lines is not None else AI_STUB_LINES)]
+        self.mode = mode
+        self.hang = hang
+        self.requests = []
+        self.sent = []
+        self.first_sent_at = None
+        self.done_at = None
+        self.stopped = False
+        stub = self
+
+        class Handler(http_server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("content-length") or 0)
+                body = self.rfile.read(length)
+                stub.requests.append(
+                    {
+                        "path": self.path,
+                        "body": body.decode("utf-8", "replace"),
+                        "auth": self.headers.get("authorization"),
+                        "at": time.monotonic(),
+                    }
+                )
+                if stub.mode == "500":
+                    payload = b'{"error":{"message":"stub upstream failure"}}'
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    self.close_connection = True
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                if stub.mode == "hang":
+                    time.sleep(stub.hang)
+                    return
+                try:
+                    time.sleep(stub.first_delay)
+                    for line in list(stub.lines):
+                        if stub.stopped:
+                            break
+                        chunk = ai_chunk(json.dumps(line, ensure_ascii=False) + "\n")
+                        self.wfile.write(("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n").encode("utf-8"))
+                        self.wfile.flush()
+                        stub.sent.append(line["word"])
+                        if stub.first_sent_at is None:
+                            stub.first_sent_at = time.monotonic()
+                        time.sleep(stub.gap)
+                    tail = {
+                        "id": "chatcmpl-stub",
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": "stub",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                    }
+                    self.wfile.write(("data: " + json.dumps(tail) + "\n\n").encode())
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    stub.done_at = time.monotonic()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        self.httpd = http_server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.daemon_threads = True
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self.httpd.server_address[1]}/v1/chat/completions"
+
+    def stop(self):
+        self.stopped = True
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class AiEvent:
+    __slots__ = ("event", "data", "at")
+
+    def __init__(self, event, data, at):
+        self.event = event
+        self.data = data
+        self.at = at
+
+
+class AiStream:
+    """Streaming POST client for /api/ai/find; also records byte counts."""
+
+    def __init__(self, url, body, timeout=25):
+        parts = urllib.parse.urlsplit(url)
+        self.conn = http_client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
+        payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        self.started = time.monotonic()
+        self.conn.request(
+            "POST",
+            parts.path + (("?" + parts.query) if parts.query else ""),
+            body=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "Content-Length": str(len(payload)),
+            },
+        )
+        self.resp = self.conn.getresponse()
+        self.status = self.resp.status
+        self.headers = {k.lower(): v for k, v in self.resp.getheaders()}
+        self.bytes = 0
+
+    def events(self):
+        name, data = None, []
+        while True:
+            raw = self.resp.readline()
+            if not raw:
+                break
+            self.bytes += len(raw)
+            at = time.monotonic()
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if not line:
+                if name or data:
+                    yield AiEvent(name or "message", "\n".join(data), at)
+                name, data = None, []
+                continue
+            if line.startswith(":"):
+                continue
+            field, _, value = line.partition(":")
+            if value.startswith(" "):
+                value = value[1:]
+            if field == "event":
+                name = value
+            elif field == "data":
+                data.append(value)
+        if name or data:
+            yield AiEvent(name or "message", "\n".join(data), time.monotonic())
+
+    def close(self):
+        try:
+            self.resp.close()
+        finally:
+            self.conn.close()
+
+    def body_text(self):
+        return self.resp.read().decode("utf-8", "replace")
+
+
+def ai_find(srv, q, timeout=25):
+    return AiStream(srv.url("/api/ai/find"), {"q": q}, timeout=timeout)
+
+
+def ai_expect_status(stream, want, what="ai find status"):
+    if stream.status != want:
+        raise Failure(f"{what}: expected {want}, got {stream.status} ({preview(stream.body_text())})")
+
+
+def ai_server(ctx, stub, paths=None):
+    env = {"PREV_AI_URL": stub.url, "PREV_AI_MODEL": "stub-model"}
+    return ctx.server(paths or [ctx.fixture("basic")], env=env)
+
+
+@test("ai", "stream_order")
+def _(ctx):
+    stub = AiStub(first_delay=0.05, gap=0.05)
+    try:
+        srv = ai_server(ctx, stub)
+        stream = ai_find(srv, AI_DESCRIPTION)
+        try:
+            ai_expect_status(stream, 200)
+            check(
+                stream.headers.get("content-type", "").startswith("text/event-stream"),
+                f"content type {stream.headers.get('content-type')!r}",
+            )
+            eq(stream.headers.get("cache-control"), "no-store", "cache policy")
+            events = list(stream.events())
+            size = stream.bytes
+        finally:
+            stream.close()
+        names = [e.event for e in events]
+        eq(names.count("candidate"), 5, f"candidate events: {names}")
+        eq(names[-1], "done", f"event order: {names}")
+        check(all(n == "candidate" for n in names[:-1]), f"event order: {names}")
+        payloads = [json.loads(e.data) for e in events[:-1]]
+        eq([p["word"] for p in payloads], [line["word"] for line in AI_STUB_LINES], "candidate order")
+        eq([p["gloss"] for p in payloads], [line["gloss"] for line in AI_STUB_LINES], "candidate glosses")
+        for p in payloads:
+            check({"word", "gloss", "dict", "k_id"} <= set(p), f"candidate fields {p}")
+            check(isinstance(p["word"], str) and len(p["word"]) <= 64, f"word {p}")
+            check(isinstance(p["gloss"], str) and len(p["gloss"]) <= 120, f"gloss {p}")
+            check((p["dict"] is None) == (p["k_id"] is None), f"dict/k_id pairing {p}")
+        done = json.loads(events[-1].data)
+        eq(done["count"], 5, "done count")
+        eq(done["cached"], False, "done cached")
+        check(isinstance(done["ttft_ms"], int) and done["ttft_ms"] > 0, f"ttft_ms {done}")
+        check(isinstance(done["provider_ms"], int) and done["provider_ms"] >= done["ttft_ms"], f"provider_ms {done}")
+        check(size > 0, f"stream bytes {size}")
+    finally:
+        stub.stop()
+
+
+@test("ai", "first_candidate_before_provider_done")
+def _(ctx):
+    stub = AiStub(first_delay=0.05, gap=0.15)
+    try:
+        srv = ai_server(ctx, stub)
+        stream = ai_find(srv, AI_DESCRIPTION)
+        try:
+            ai_expect_status(stream, 200)
+            it = stream.events()
+            first = next(it)
+            eq(first.event, "candidate", f"first event {first.event}")
+            check(
+                stub.done_at is None,
+                "provider had finished before the first candidate reached the client",
+            )
+            rest = list(it)
+        finally:
+            stream.close()
+        done = [e for e in rest if e.event == "done"]
+        eq(len(done), 1, f"done events {[e.event for e in rest]}")
+        check(done[0].at > first.at, "done precedes the first candidate")
+        check(done[0].at - first.at >= 0.4, f"candidates arrived in one burst ({done[0].at - first.at:.3f}s)")
+        eq(len([e for e in rest if e.event == "candidate"]), 4, "remaining candidates")
+    finally:
+        stub.stop()
+
+
+@test("ai", "missing_env_gives_503")
+def _(ctx):
+    srv = ctx.server([ctx.fixture("basic")])
+    stream = ai_find(srv, AI_DESCRIPTION)
+    try:
+        ai_expect_status(stream, 503)
+    finally:
+        stream.close()
+
+
+@test("ai", "provider_500_gives_error_event")
+def _(ctx):
+    stub = AiStub(mode="500")
+    try:
+        srv = ai_server(ctx, stub)
+        stream = ai_find(srv, AI_DESCRIPTION)
+        try:
+            ai_expect_status(stream, 200)
+            events = list(stream.events())
+        finally:
+            stream.close()
+        errors = [e for e in events if e.event == "error"]
+        eq(len(errors), 1, f"error events {[e.event for e in events]}")
+        payload = json.loads(errors[0].data)
+        check(isinstance(payload.get("message"), str) and payload["message"], f"error message {payload}")
+        check(isinstance(payload.get("partial"), bool), f"error partial {payload}")
+        eq(len(stub.requests), 1, "provider attempts")
+    finally:
+        stub.stop()
+
+
+@test("ai", "bad_query_gives_400")
+def _(ctx):
+    stub = AiStub()
+    try:
+        srv = ai_server(ctx, stub)
+        for q, what in ((("测" * 201), "201 chars"), ("   ", "whitespace only")):
+            stream = ai_find(srv, q)
+            try:
+                ai_expect_status(stream, 400, f"{what} status")
+            finally:
+                stream.close()
+        eq(len(stub.requests), 0, "provider was called for an invalid query")
+    finally:
+        stub.stop()
+
+
+@test("ai", "cache_hit")
+def _(ctx):
+    stub = AiStub(first_delay=0.03, gap=0.02)
+    try:
+        srv = ai_server(ctx, stub)
+        first = ai_find(srv, AI_DESCRIPTION)
+        try:
+            ai_expect_status(first, 200)
+            first_events = list(first.events())
+        finally:
+            first.close()
+        first_done = json.loads(first_events[-1].data)
+        eq(first_done["cached"], False, "first call cached flag")
+        second = ai_find(srv, AI_DESCRIPTION)
+        try:
+            ai_expect_status(second, 200)
+            second_events = list(second.events())
+        finally:
+            second.close()
+        second_done = json.loads(second_events[-1].data)
+        eq(second_done["cached"], True, "second call cached flag")
+        eq(second_done["ttft_ms"], 0, "cache hit ttft")
+        eq(second_done["count"], 5, "cache hit count")
+        eq(
+            [json.loads(e.data)["word"] for e in second_events if e.event == "candidate"],
+            [line["word"] for line in AI_STUB_LINES],
+            "cache hit words",
+        )
+        eq(len(stub.requests), 1, "provider calls across two identical queries")
+    finally:
+        stub.stop()
+
+
+def run_ai_ui(ctx, args):
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return [Result("aiui.import", "aiui", "skip", 0.0, "playwright not installed (pip install playwright)")]
+
+    executable = os.environ.get("PREV_CHROMIUM", "/usr/bin/chromium")
+    if not Path(executable).exists():
+        executable = None
+
+    stub = AiStub(first_delay=0.05, gap=0.25)
+    srv = None
+    out = []
+
+    def step_result(name, seconds, status="pass", detail=""):
+        out.append(Result(f"aiui.{name}", "aiui", status, seconds, detail))
+
+    try:
+        srv = ai_server(ctx, stub, [ctx.dict_file("machine-translate", "machine-translate.mdx")])
+        ws = srv.ws()
+        try:
+            items = ws.rpc("suggest_words", ["", 0, False], timeout=30)["result"]["items"]
+        finally:
+            ws.close()
+        resolved = items[0][0]
+        hit = srv.get("/api/d/0/lookup/" + urllib.parse.quote(resolved, safe=""))
+        eq(hit.status, 200, "resolved word lookup")
+        check(json.loads(hit.text)["items"], f"fixture word {resolved!r} does not resolve")
+        stub.lines = [
+            {"word": resolved, "gloss": "词典里有的词"},
+            {"word": "zzzz-no-such-entry", "gloss": "词典里没有"},
+            {"word": "qqqq-no-such-entry", "gloss": "也没有"},
+        ]
+
+        with sync_playwright() as pw:
+            try:
+                browser = pw.chromium.launch(headless=True, executable_path=executable, args=["--no-sandbox"])
+            except Exception as e:
+                return [Result("aiui.launch", "aiui", "skip", 0.0, f"cannot launch chromium: {e}")]
+            page = browser.new_page(viewport={"width": 1280, "height": 820})
+            context = page.context
+            page_errors = []
+            page.on("pageerror", lambda e: page_errors.append(str(e)))
+            try:
+                context.grant_permissions(["clipboard-read", "clipboard-write"])
+            except Exception:
+                pass
+
+            def step(name, fn):
+                t = time.time()
+                try:
+                    fn()
+                    step_result(name, time.time() - t)
+                except Exception as e:
+                    step_result(name, time.time() - t, "fail", str(e))
+                    raise
+
+            try:
+                page.goto(srv.url("/"), wait_until="load")
+                step("focus", lambda: page.wait_for_function(
+                    "document.activeElement && document.activeElement.id === 'query'"))
+                step("baseline", lambda: page.wait_for_selector(".word-row", timeout=8000))
+
+                def enter_mode():
+                    page.fill("#query", "a")
+                    page.wait_for_timeout(350)
+                    page.keyboard.press("Alt+a")
+                    page.wait_for_timeout(200)
+                    check("AI 查词" in page.inner_text("#status"), "Alt+A did not enter AI mode")
+
+                step("alt_a_enters", enter_mode)
+
+                def first_row():
+                    page.fill("#query", AI_DESCRIPTION)
+                    page.keyboard.press("Enter")
+                    page.wait_for_selector(".word-row.ai", timeout=8000)
+                    check(stub.done_at is None, "all rows arrived only after the provider finished")
+                    check(page.locator(".word-row.ai").count() >= 1, "no AI rows")
+
+                step("first_row_progressive", first_row)
+
+                def all_rows():
+                    page.wait_for_function(
+                        "() => document.querySelectorAll('.word-row.ai').length >= 3", timeout=8000)
+                    words = page.eval_on_selector_all(".word-row.ai", "els => els.map(e => e.dataset.word)")
+                    eq(words, [line["word"] for line in stub.lines], "AI row order")
+
+                step("rows_append", all_rows)
+
+                def resolved_click():
+                    page.locator(".word-row.ai").nth(0).click()
+                    page.wait_for_timeout(700)
+                    src = page.get_attribute("#entry", "src") or ""
+                    check("/api/d/0/item/" in src, f"resolved row did not open the entry ({src})")
+
+                step("resolved_row_opens", resolved_click)
+
+                def unresolved_click():
+                    page.locator(".word-row.ai").nth(1).click()
+                    page.wait_for_timeout(300)
+                    check("已复制" in page.inner_text("#status"), "unresolved row did not copy")
+
+                step("unresolved_row_copies", unresolved_click)
+
+                def esc_restores():
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(500)
+                    check("AI 查词" not in page.inner_text("#status"), "Esc did not leave AI mode")
+                    eq(page.input_value("#query"), "a", "query after Esc")
+                    eq(page.locator(".word-row.ai").count(), 0, "AI rows after Esc")
+                    check(page.locator(".word-row").count() > 0, "normal rows after Esc")
+
+                step("esc_restores", esc_restores)
+
+                if page_errors:
+                    step_result("page_errors", 0, "fail", "; ".join(page_errors))
+                else:
+                    step_result("page_errors", 0)
+            except Exception:
+                pass
+            finally:
+                browser.close()
+    except Exception as e:
+        step_result("setup", 0, "fail", f"{type(e).__name__}: {e}")
+    finally:
+        if srv:
+            srv.stop()
+        stub.stop()
+    return out
+
+
 # ------------------------------------------------------------------ ui suite
 
 
@@ -1503,8 +1988,10 @@ def cmd_run(args):
                 print(f"       {type(e).__name__}: {e}")
             finally:
                 ctx.stop_servers()
-        if "ui" in suites:
-            for r in run_ui(ctx, args):
+        for extra, runner in (("aiui", run_ai_ui), ("ui", run_ui)):
+            if extra not in suites:
+                continue
+            for r in runner(ctx, args):
                 if r.status == "skip" and args.require_ui:
                     r.status = "fail"
                 results.append(r)
