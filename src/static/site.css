@@ -1,5 +1,6 @@
 :root {
     --sidebar-width: 260px;
+    --ai-width: 380px;
     --border: #cbd3dd;
     --border-soft: #e3e8ee;
     --muted: #6b7280;
@@ -293,40 +294,359 @@ body {
     text-overflow: ellipsis;
 }
 
-/* ---------------------------------------------------------------- ai mode */
+/* ---------------------------------------------------------------- ai panel */
 
-body.ai-mode #query {
-    background: #f6faff;
+#ai-btn {
+    flex: 0 0 auto;
+    height: 30px;
+    padding: 0 7px;
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    color: #444;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    cursor: pointer;
 }
 
-body.ai-mode #status {
+#ai-btn:hover {
+    background: var(--row-hover);
+}
+
+body.ai-open #ai-btn {
     color: var(--accent);
+    background: var(--row-active);
+    border-color: #b9d0e6;
+}
+
+#ai-split {
+    flex: 0 0 6px;
+    cursor: col-resize;
+    background: #f1f4f7;
+    border-left: 1px solid var(--border-soft);
+    border-right: 1px solid var(--border-soft);
+}
+
+#ai-split:hover,
+#ai-split.dragging {
+    background: var(--row-active);
+}
+
+#ai-panel {
+    flex: 0 0 var(--ai-width);
+    width: var(--ai-width);
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: #fbfcfd;
+    border-left: 1px solid var(--border);
+}
+
+body:not(.ai-open) #ai-panel,
+body:not(.ai-open) #ai-split {
+    display: none;
+}
+
+#ai-head {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 8px;
+    background: #fff;
+    border-bottom: 1px solid var(--border-soft);
+}
+
+#ai-title {
+    flex: 1 1 auto;
+    min-width: 0;
     font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
-/* Candidate rows wrap: the gloss is the point, so it is never clipped to a
-   single ellipsised line the way a headword row is. */
-.word-row.ai {
-    white-space: normal;
-    padding: 4px 10px;
+#ai-new,
+#ai-close {
+    flex: 0 0 auto;
+    height: 24px;
+    padding: 0 7px;
+    font-family: inherit;
+    font-size: 12px;
+    color: #444;
+    background: #fff;
+    border: 1px solid var(--border-soft);
+    border-radius: 4px;
+    cursor: pointer;
 }
 
-.word-row.ai .word-text {
-    color: #1f2328;
-    font-weight: 600;
+#ai-new:hover,
+#ai-close:hover {
+    background: var(--row-hover);
 }
 
-.word-row.ai .word-gloss {
-    display: block;
+#ai-log {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: thin;
+}
+
+.ai-msg {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.ai-msg.user {
+    align-self: flex-end;
+    max-width: 92%;
+    padding: 5px 8px;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    word-break: break-word;
+    background: var(--row-active);
+    border-radius: 8px;
+}
+
+.ai-msg.assistant {
+    align-self: stretch;
+}
+
+.ai-text {
+    line-height: 1.6;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.ai-text:empty {
+    display: none;
+}
+
+.ai-tools {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.ai-tools:empty,
+.ai-cites:empty {
+    display: none;
+}
+
+/* One compact activity line per tool call; the full summary is in the title. */
+.ai-tool {
+    padding: 0 6px;
     font-size: 11px;
-    line-height: 1.5;
+    line-height: 1.7;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    border-left: 2px solid var(--border-soft);
+}
+
+.ai-tool.err {
+    color: #b3261e;
+    border-left-color: #b3261e;
+}
+
+.ai-cites {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    padding-top: 2px;
+}
+
+.ai-cite {
+    max-width: 100%;
+    padding: 1px 8px;
+    font-family: inherit;
+    font-size: 11px;
+    color: var(--accent);
+    background: #eaf1fa;
+    border: 1px solid #cfe0f2;
+    border-radius: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+}
+
+.ai-cite:hover {
+    background: var(--row-active);
+}
+
+.ai-hint {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: pre-wrap;
+}
+
+.ai-hint.err {
+    color: #b3261e;
+}
+
+#ai-empty {
+    padding: 8px 2px;
+    font-size: 12px;
+    color: var(--muted);
+    line-height: 1.6;
+}
+
+#ai-empty .ai-sugs {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 8px;
+}
+
+.ai-sug {
+    padding: 5px 8px;
+    font-family: inherit;
+    font-size: 12px;
+    color: #333;
+    text-align: left;
+    background: #fff;
+    border: 1px solid var(--border-soft);
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+.ai-sug:hover {
+    background: var(--row-hover);
+}
+
+#ai-state {
+    flex: 0 0 auto;
+    padding: 0 10px 4px;
+    font-size: 11px;
     color: var(--muted);
 }
 
-.word-row.hint.ai-error {
+#ai-state[hidden] {
+    display: none;
+}
+
+#ai-compose {
+    flex: 0 0 auto;
+    padding: 8px;
+    background: #fff;
+    border-top: 1px solid var(--border-soft);
+}
+
+#ai-input {
+    display: block;
+    width: 100%;
+    min-height: 54px;
+    max-height: 140px;
+    padding: 5px 7px;
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.5;
+    color: inherit;
+    background: #fff;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    outline: none;
+    resize: none;
+}
+
+#ai-input:focus {
+    border-color: #7aa7d4;
+    box-shadow: 0 0 0 2px rgba(39, 106, 173, 0.12);
+}
+
+#ai-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-top: 6px;
+}
+
+#ai-send,
+#ai-stop {
+    flex: 0 0 auto;
+    height: 26px;
+    padding: 0 10px;
+    font-family: inherit;
+    font-size: 12px;
+    color: #fff;
+    background: var(--accent);
+    border: 1px solid var(--accent);
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+#ai-send:hover:enabled {
+    background: #1f5c96;
+}
+
+#ai-send:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
+#ai-stop {
     color: #b3261e;
-    border-left-color: #b3261e;
-    white-space: normal;
+    background: #fff;
+    border-color: #d9b7b4;
+}
+
+#ai-stop:hover {
+    background: #fbeeed;
+}
+
+#ai-stop[hidden] {
+    display: none;
+}
+
+#ai-hint {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 11px;
+    color: var(--muted);
+    text-align: right;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+/* Narrow screens: the panel becomes an overlay drawer, width min(92vw, 420px). */
+#ai-scrim {
+    display: none;
+}
+
+@media (max-width: 999px) {
+    #ai-split {
+        display: none;
+    }
+
+    #ai-panel {
+        position: fixed;
+        top: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 60;
+        width: min(92vw, 420px);
+        box-shadow: -8px 0 24px rgba(0, 0, 0, 0.18);
+    }
+
+    body.ai-open #ai-scrim {
+        display: block;
+        position: fixed;
+        inset: 0;
+        z-index: 50;
+        background: rgba(15, 23, 32, 0.22);
+    }
 }
 
 /* ---------------------------------------------------------------- splitter */

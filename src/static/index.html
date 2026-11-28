@@ -17,6 +17,8 @@
     <aside id="sidebar">
         <div id="search-row">
             <input type="text" id="query" autocomplete="off" autocapitalize="off" spellcheck="false" autofocus />
+            <button type="button" id="ai-btn" title="AI 对话 (Alt+A)" aria-controls="ai-panel"
+                aria-expanded="false">AI</button>
             <button type="button" id="sort-btn" title="切换词头顺序">↑</button>
         </div>
         <div id="dict-row">
@@ -34,6 +36,25 @@
     <main id="pane">
         <iframe id="entry" src="about:blank" title="词条"></iframe>
     </main>
+    <div id="ai-split" role="separator" aria-orientation="vertical" title="拖动调整宽度，双击复位"></div>
+    <aside id="ai-panel" aria-label="AI 对话">
+        <div id="ai-head">
+            <span id="ai-title">AI 对话</span>
+            <button type="button" id="ai-new" title="清空对话">新对话</button>
+            <button type="button" id="ai-close" title="收起 (Esc)">×</button>
+        </div>
+        <div id="ai-log" role="log" aria-live="polite"></div>
+        <div id="ai-state" hidden></div>
+        <div id="ai-compose">
+            <textarea id="ai-input" rows="2" placeholder="问词义、用法或让 AI 查词典…"></textarea>
+            <div id="ai-actions">
+                <button type="button" id="ai-send" title="发送 (Enter)">发送</button>
+                <button type="button" id="ai-stop" title="停止 (Esc)" hidden>停止</button>
+                <span id="ai-hint">Enter 发送 · Shift+Enter 换行</span>
+            </div>
+        </div>
+    </aside>
+    <div id="ai-scrim"></div>
 </body>
 
 </html>
