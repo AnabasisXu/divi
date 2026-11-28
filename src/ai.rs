@@ -159,8 +159,12 @@ fn stream_with_timeout(
             Err(e) => return Err(classify_io(e)),
         }
         // `read_until` always stops on a newline, so a multi-byte character is
-        // never split here.
-        let event = String::from_utf8_lossy(&line);
+        // never split here. Bytes that are not UTF-8 are dropped whole: decoding
+        // them lossily would rewrite them into replacement characters and could
+        // smuggle those into a candidate.
+        let Ok(event) = std::str::from_utf8(&line) else {
+            continue;
+        };
         let Some(payload) = event.trim_end().strip_prefix("data:") else {
             continue;
         };
@@ -313,7 +317,7 @@ mod tests {
 
     /// Raw HTTP stub: one connection, then `frames` written `gap` apart. An
     /// empty frame list means the body never arrives, which is the timeout case.
-    fn stub(status: &str, frames: Vec<String>, gap: Duration) -> (String, JoinHandle<()>) {
+    fn stub(status: &str, frames: Vec<Vec<u8>>, gap: Duration) -> (String, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let status = status.to_string();
@@ -327,7 +331,7 @@ mod tests {
             .unwrap();
             for frame in frames {
                 thread::sleep(gap);
-                if sock.write_all(frame.as_bytes()).is_err() {
+                if sock.write_all(&frame).is_err() {
                     return;
                 }
                 let _ = sock.flush();
@@ -359,9 +363,9 @@ mod tests {
     }
 
     /// One SSE frame carrying `content` as the model delta.
-    fn sse(content: &str) -> String {
+    fn sse(content: &str) -> Vec<u8> {
         let event = json!({"choices": [{"delta": {"content": content}}]});
-        format!("data: {event}\n\n")
+        format!("data: {event}\n\n").into_bytes()
     }
 
     fn cfg(url: &str) -> AiConfig {
@@ -423,6 +427,25 @@ mod tests {
         server.join().unwrap();
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[1].gloss, "y");
+    }
+
+    #[test]
+    fn skips_invalid_utf8_frame() {
+        let mut bad = b"data: {\"choices\":[{\"delta\":{\"content\":\"".to_vec();
+        bad.extend_from_slice(&[0xff, 0xfe]);
+        bad.extend_from_slice(b"\"}}]}\n\n");
+        let (url, server) = stub(
+            "200 OK",
+            vec![bad, sse("{\"word\":\"Dutch oven\",\"gloss\":\"在被窝里\"}\n")],
+            Duration::from_millis(10),
+        );
+        let mut seen = Vec::new();
+        stream_with_timeout(&cfg(&url), "desc", TIMEOUT, &mut |c| seen.push(c)).unwrap();
+        server.join().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].word, "Dutch oven");
+        assert!(!seen[0].gloss.contains('\u{fffd}'));
+        assert!(!seen[0].word.contains('\u{fffd}'));
     }
 
     #[test]

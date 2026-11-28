@@ -24,7 +24,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Semaphore};
 
 const INDEX_HTML: &str = include_str!("static/index.html");
 const ITEM_HTML: &str = include_str!("static/item.html");
@@ -275,6 +275,10 @@ struct AppState {
     /// Last 32 AI queries, keyed by the trimmed description. FIFO, not LRU: a
     /// repeat of any recent query is a hit until 32 newer ones push it out.
     ai_cache: Mutex<VecDeque<(String, Vec<Candidate>)>>,
+    /// Ceiling on in-flight provider calls. An abandoned request keeps a
+    /// blocking thread until the provider timeout, so the count is capped
+    /// rather than queued.
+    ai_slots: Arc<Semaphore>,
 }
 
 /// The shell page is base-agnostic: links are relative and the mount prefix is
@@ -626,6 +630,9 @@ fn dict_from_referer(referer: &str) -> Option<usize> {
 // ---------------------------------------------------------------- ai lookup
 
 const AI_CACHE_ENTRIES: usize = 32;
+/// Provider calls allowed at once. Also the number of blocking threads an
+/// abandoned query can pin until the 15 s timeout.
+const AI_SLOTS: usize = 8;
 /// Upper bound on the wait for the provider's first message. The provider call
 /// itself gives up after 15 s; this only covers a task that never reports.
 const AI_FIRST_MSG_WAIT: Duration = Duration::from_secs(16);
@@ -852,6 +859,11 @@ async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
     if let Some(candidates) = cache_get(&state, q) {
         return cached_response(&state, candidates).await;
     }
+    // A cache hit is cheap and skipped the cap on purpose; a provider call is
+    // not, and an abandoned one holds its thread until the timeout.
+    let Ok(permit) = state.ai_slots.clone().try_acquire_owned() else {
+        return HttpResponse::TooManyRequests().json(json!({"error": "too many ai requests"}));
+    };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let dicts = state.dicts.clone();
@@ -863,8 +875,12 @@ async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
     };
     let task_description = description.clone();
     // `web::block` starts the blocking closure at once; the join handle is not
-    // awaited because the channel carries every result.
-    let _ = web::block(move || run_stream(task_cfg, &task_description, dicts, tx));
+    // awaited because the channel carries every result. The permit lives in the
+    // closure, so it is released when the provider call really ends.
+    let _ = web::block(move || {
+        let _permit = permit;
+        run_stream(task_cfg, &task_description, dicts, tx);
+    });
 
     // Nothing has been written yet, so the first message still decides between
     // a status code (provider unreachable) and a stream.
@@ -1474,6 +1490,7 @@ async fn main() -> std::io::Result<()> {
         dicts,
         tx,
         ai_cache: Mutex::new(VecDeque::new()),
+        ai_slots: Arc::new(Semaphore::new(AI_SLOTS)),
     });
     let listening = format!("listening on http://127.0.0.1:{port}{base}/");
     let server = HttpServer::new(move || {

@@ -149,7 +149,9 @@ data: {"count":5,"cached":false,"ttft_ms":410,"provider_ms":812}
 - 服务端按 provider 的 SSE `delta.content` 增量拼接，每遇到换行就解析一行 NDJSON（`{"word","gloss"}`）。整段回复里没有任何一行能解析时，才把全文去掉代码围栏后当作 JSON 数组再解析一次。
 - 同一个描述再次查询走进程内缓存（32 条，FIFO）：立刻重放全部候选，`done` 里 `cached` 为 `true`、`ttft_ms` 为 0。
 
-错误分两段：还没写出任何字节就给状态码——未配置 503、`q` 非法 400、provider 连不上 502；已经开始写事件则发一条 `error` 事件，`partial` 表示之前是否已送出候选：
+同一时间最多 8 个进行中的 provider 调用（缓存命中不占名额），第 9 个请求直接 429 `{"error":"too many ai requests"}`，不排队：放弃的客户端会一直占着阻塞线程直到 15 秒超时，排队只会让积压更深。
+
+错误分两段：还没写出任何字节就给状态码——未配置 503、`q` 非法 400、provider 连不上 502、并发超过 8 路 429；已经开始写事件则发一条 `error` 事件，`partial` 表示之前是否已送出候选：
 
 ```
 event: error
