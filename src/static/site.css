@@ -293,6 +293,42 @@ body {
     text-overflow: ellipsis;
 }
 
+/* ---------------------------------------------------------------- ai mode */
+
+body.ai-mode #query {
+    background: #f6faff;
+}
+
+body.ai-mode #status {
+    color: var(--accent);
+    font-weight: 600;
+}
+
+/* Candidate rows wrap: the gloss is the point, so it is never clipped to a
+   single ellipsised line the way a headword row is. */
+.word-row.ai {
+    white-space: normal;
+    padding: 4px 10px;
+}
+
+.word-row.ai .word-text {
+    color: #1f2328;
+    font-weight: 600;
+}
+
+.word-row.ai .word-gloss {
+    display: block;
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--muted);
+}
+
+.word-row.hint.ai-error {
+    color: #b3261e;
+    border-left-color: #b3261e;
+    white-space: normal;
+}
+
 /* ---------------------------------------------------------------- splitter */
 
 #splitter {
