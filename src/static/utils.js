@@ -884,7 +884,9 @@ function ai_restore_message(m) {
     text.textContent = typeof m.text === 'string' ? m.text : '';
     var cites = document.createElement('div');
     cites.className = 'ai-cites';
-    (m.tools || []).forEach(function (t) {
+    var toolList = Array.isArray(m.tools) ? m.tools : [];
+    var citeList = Array.isArray(m.citations) ? m.citations : [];
+    toolList.forEach(function (t) {
         if (!t || typeof t.text !== 'string') return;
         var row = document.createElement('div');
         row.className = t.status === 'error' ? 'ai-tool err' : 'ai-tool';
@@ -894,7 +896,7 @@ function ai_restore_message(m) {
         row.title = t.text;
         tools.appendChild(row);
     });
-    (m.citations || []).forEach(function (c) {
+    citeList.forEach(function (c) {
         if (!c || typeof c.dict !== 'number' || typeof c.k_id !== 'number') return;
         var copy = { dict: c.dict, k_id: c.k_id, word: c.word || '', name: c.name || '' };
         cites.appendChild(ai_cite_chip(copy));
