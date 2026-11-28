@@ -127,7 +127,7 @@ prev dictionary.mdx --ai-config divi-work.env
 divi-work.env.example
 ```
 
-文件是 `KEY=VALUE` 形式，空行和整行 `#` 注释会被忽略。`${NAME}` 会从环境变量展开；变量不存在时按空值处理，因此密钥可以不写进文件：
+文件是 `KEY=VALUE` 形式，空行和整行 `#` 注释会被忽略。`${NAME}` 由 divi-work 自己从环境变量展开；变量不存在时按空值处理，因此密钥可以不写进文件。systemd 的 `EnvironmentFile=` 和 docker 的 `--env-file` 不会展开这个写法，必须让 divi-work 自己读 `--ai-config`：
 
 ```sh
 export MOXUNA_API_KEY=sk-...
