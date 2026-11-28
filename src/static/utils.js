@@ -823,13 +823,15 @@ function ai_new_chat() {
 function ai_clean_messages() {
     return state.ai.messages.slice(-AI_HISTORY).map(function (m) {
         if (m.role === 'user') return { role: 'user', text: m.text || '' };
+        var tools = Array.isArray(m.tools) ? m.tools : [];
+        var cites = Array.isArray(m.citations) ? m.citations : [];
         return {
             role: 'assistant',
             text: m.text || '',
-            tools: (m.tools || []).map(function (t) {
+            tools: tools.map(function (t) {
                 return { name: t.name || '', status: t.status || 'ok', text: t.text || '' };
             }),
-            citations: (m.citations || []).map(function (c) {
+            citations: cites.map(function (c) {
                 return { dict: c.dict, k_id: c.k_id, word: c.word || '', name: c.name || '' };
             })
         };
