@@ -17,7 +17,8 @@ Examples:
   ai_latency.py selftest
   ai_latency.py stub --binary target/release/prev --dict ~/divi-corpus/dicts/machine-translate/machine-translate.mdx --runs 50
   ai_latency.py provider --url https://api.example/v1/chat/completions --model qwen2.5:7b --prev-url http://127.0.0.1:9090
-  ai_latency.py cache --prev-url http://127.0.0.1:9090
+  ai_latency.py cache --binary target/release/prev --dict ~/divi-corpus/dicts/machine-translate/machine-translate.mdx
+  ai_latency.py cache --prev-url http://127.0.0.1:9090   # prev must already have a provider
   ai_latency.py ui --prev-url http://127.0.0.1:9090 --runs 20
 """
 
@@ -506,7 +507,19 @@ def mode_provider(args):
 
 
 def mode_cache(args):
-    base, proc = prev_base(args)
+    # The first call has to succeed for there to be anything cached: a spawned
+    # prev needs a provider, so start the stub unless prev is already running.
+    stub = None
+    proc = None
+    if args.prev_url:
+        base = args.prev_url.rstrip("/")
+    else:
+        stub = StubProvider(first_delay=0.03, gap=0.02)
+        try:
+            base, proc = prev_base(args, {"PREV_AI_URL": stub.url, "PREV_AI_MODEL": "stub"})
+        except BaseException:
+            stub.stop()
+            raise
     q = args.q or DESCRIPTIONS[0]
     try:
         first = stub_iteration(base, q, None, timeout=args.timeout)
@@ -518,6 +531,8 @@ def mode_cache(args):
         if proc:
             proc.terminate()
             proc.wait(timeout=10)
+        if stub:
+            stub.stop()
     hits = [s for s in samples[1:] if s["first_ms"] is not None and not s["failure"] and s["status"] == 200]
     cached = [s for s in hits if (s["done"] or {}).get("cached") is True]
     metrics = {
@@ -527,6 +542,7 @@ def mode_cache(args):
     record = {
         "mode": "cache",
         "q": q,
+        "stub_provider": stub is not None,
         "calls": len(samples),
         "prime": first,
         "metrics": metrics,
