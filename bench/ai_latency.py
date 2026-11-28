@@ -19,7 +19,8 @@ Examples:
   ai_latency.py provider --url https://api.example/v1/chat/completions --model qwen2.5:7b --prev-url http://127.0.0.1:9090
   ai_latency.py cache --binary target/release/prev --dict ~/divi-corpus/dicts/machine-translate/machine-translate.mdx
   ai_latency.py cache --prev-url http://127.0.0.1:9090   # prev must already have a provider
-  ai_latency.py ui --prev-url http://127.0.0.1:9090 --runs 20
+  ai_latency.py ui --binary target/release/prev --dict ~/divi-corpus/dicts/machine-translate/machine-translate.mdx --runs 20
+  ai_latency.py ui --prev-url http://127.0.0.1:9090 --runs 20   # prev must already have a provider
 """
 
 import argparse
@@ -570,7 +571,19 @@ def mode_ui(args):
     if not Path(executable).exists():
         print(f"[SKIP] ui mode: no chromium at {executable} (set PREV_CHROMIUM)")
         return 0
-    base, proc = prev_base(args)
+    # A browser run needs a working provider: start the stub unless prev is
+    # already running with one configured.
+    stub = None
+    proc = None
+    if args.prev_url:
+        base = args.prev_url.rstrip("/")
+    else:
+        stub = StubProvider(first_delay=0.03, gap=0.02)
+        try:
+            base, proc = prev_base(args, {"PREV_AI_URL": stub.url, "PREV_AI_MODEL": "stub"})
+        except BaseException:
+            stub.stop()
+            raise
     page_url = args.page or base.rstrip("/") + "/"
     qs = args.descriptions or DESCRIPTIONS
     samples = []
@@ -613,9 +626,18 @@ def mode_ui(args):
         if proc:
             proc.terminate()
             proc.wait(timeout=10)
+        if stub:
+            stub.stop()
     ok = [s for s in samples if s.get("first_ms") is not None]
     metrics = {"first_row_ms": summarize([s["first_ms"] for s in ok])}
-    record = {"mode": "ui", "page": page_url, "runs": args.runs, "metrics": metrics, "samples": samples}
+    record = {
+        "mode": "ui",
+        "page": page_url,
+        "stub_provider": stub is not None,
+        "runs": args.runs,
+        "metrics": metrics,
+        "samples": samples,
+    }
     return finish_record(args, "ui", record, [("first_row_ms", args.max_first_ms)], samples)
 
 
