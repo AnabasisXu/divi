@@ -37,7 +37,10 @@ var state = {
     anchor_count: 0,
     anchor_want: 0,
     pendingMove: 0,
-    k_id: null
+    k_id: null,
+    // Alt+A: Chinese description lookup. One object, so mode and progress can
+    // never disagree; seq invalidates streams a newer request has replaced.
+    ai: { mode: false, status: 'idle', items: [], seq: 0, ctrl: null, firstAt: 0 }
 };
 
 // Sidebar snapshot per dictionary id, restored when switching back.
@@ -367,6 +370,10 @@ function mark_current(k_id, dictId) {
 function adopt_dict(id) {
     if (!state.dicts.length || id === state.dict) return;
     state.dict = id;
+    // The sidebar source must follow the newly adopted dictionary: otherwise a
+    // later search (e.g. leaving AI mode) lists the old dictionary's words
+    // while the status bar names this one. A merged list stays merged.
+    if (!state.union) state.listDict = id;
     try { localStorage.setItem('preview.dict', current_dict().name); } catch (e) { }
     render_dict_button();
     update_status();
@@ -559,6 +566,328 @@ function set_order(desc) {
     search(els.query.value.trim());
 }
 
+// ------------------------------------------------------------------ ai lookup
+
+// Alt+A asks the server to turn a Chinese description into English candidates.
+// The reply is an event stream: each candidate is appended the moment it
+// parses, so the first hit is on screen long before the model finishes.
+var aiSavedQuery = '';   // query the normal sidebar had before Alt+A
+var aiElapsed = 0;       // ms from submit to done, for the status bar
+var aiNote = '';         // transient status override, e.g. 已复制
+var aiNoteTimer = null;
+
+function ai_status_text() {
+    if (aiNote) return 'AI 查词 · ' + aiNote;
+    if (state.ai.status === 'loading') return 'AI 查词 · 查询中…（Esc 中止）';
+    if (state.ai.status === 'done') {
+        return 'AI 查词 · ' + state.ai.items.length + ' 条候选 · ' + aiElapsed + ' ms';
+    }
+    if (state.ai.status === 'error') return 'AI 查词 · 出错，按 Enter 重试';
+    return 'AI 查词 · 输入中文描述，Enter 查询';
+}
+
+function ai_paint_status() {
+    els.status.textContent = ai_status_text();
+}
+
+function ai_flash(text) {
+    aiNote = text;
+    ai_paint_status();
+    clearTimeout(aiNoteTimer);
+    aiNoteTimer = setTimeout(function () {
+        aiNote = '';
+        ai_paint_status();
+    }, 1400);
+}
+
+// Bump seq first: every callback checks it, so an aborted or superseded stream
+// can no longer touch the list or the status bar.
+function ai_abort() {
+    state.ai.seq++;
+    if (state.ai.ctrl) {
+        try { state.ai.ctrl.abort(); } catch (e) { }
+        state.ai.ctrl = null;
+    }
+    return state.ai.seq;
+}
+
+function ai_hint(text, cls) {
+    var row = document.createElement('div');
+    row.className = cls ? 'word-row hint ' + cls : 'word-row hint';
+    row.textContent = text;     // model text is never HTML
+    els.list.appendChild(row);
+    return row;
+}
+
+function ai_row(item) {
+    var row = document.createElement('div');
+    row.className = 'word-row ai';
+    row.dataset.word = item.word;
+    // dict and k_id are both integers when the word exists in a dictionary,
+    // both null otherwise. Only a hit row is clickable as an entry.
+    if (item.dict !== null && item.dict !== undefined) {
+        row.dataset.dict = item.dict;
+        row.dataset.id = item.k_id;
+        var tag = document.createElement('span');
+        tag.className = 'word-dict';
+        tag.textContent = dict_name(item.dict) || ('#' + item.dict);
+        row.appendChild(tag);
+    }
+    var word = document.createElement('span');
+    word.className = 'word-text';
+    word.textContent = item.word;
+    row.appendChild(word);
+    var gloss = document.createElement('span');
+    gloss.className = 'word-gloss';
+    gloss.textContent = item.gloss;
+    row.appendChild(gloss);
+    return row;
+}
+
+function ai_append(item) {
+    els.list.appendChild(ai_row(item));
+    state.ai.items.push(item);
+    if (!state.ai.firstAt) {
+        state.ai.firstAt = performance.now();
+        if (window.performance && performance.mark) performance.mark('ai:first-row');
+    }
+}
+
+function ai_error(message) {
+    state.ai.status = 'error';
+    aiElapsed = 0;
+    aiNote = '';
+    ai_hint(message, 'ai-error');
+    ai_paint_status();
+}
+
+function ai_finish(seq, t0) {
+    // A newer request (or Esc) owns the list now; a late done must not win.
+    if (seq !== state.ai.seq) return;
+    state.ai.ctrl = null;
+    if (state.ai.status === 'error') return;
+    state.ai.status = 'done';
+    aiElapsed = Math.round(performance.now() - t0);
+    if (window.performance && performance.mark) performance.mark('ai:done');
+    if (!state.ai.items.length) {
+        ai_hint('没有候选，换个描述再试');
+    }
+    ai_paint_status();
+}
+
+function ai_http_message(status) {
+    if (status === 503) return 'AI 查词未配置：需设置 PREV_AI_URL 与 PREV_AI_MODEL';
+    if (status === 400) return '描述长度需为 1–200 字';
+    if (status === 502) return 'provider 连不上，稍后重试';
+    return '查询失败（HTTP ' + status + '）';
+}
+
+// Drain every complete event block from the buffer and keep the partial tail.
+function ai_feed(buf, seq, t0) {
+    for (; ;) {
+        var at = buf.search(/\r?\n\r?\n/);
+        if (at < 0) return buf;
+        var block = buf.slice(0, at);
+        var gap = buf.slice(at).match(/^\r?\n\r?\n/);
+        buf = buf.slice(at + (gap ? gap[0].length : 2));
+        ai_block(block, seq, t0);
+    }
+}
+
+function ai_block(block, seq, t0) {
+    var event = 'message';
+    var data = [];
+    block.split(/\r?\n/).forEach(function (line) {
+        if (!line || line.charAt(0) === ':') return;   // comment / keep-alive
+        var colon = line.indexOf(':');
+        var field = colon < 0 ? line : line.slice(0, colon);
+        var value = colon < 0 ? '' : line.slice(colon + 1);
+        if (value.charAt(0) === ' ') value = value.slice(1);
+        if (field === 'event') event = value;
+        else if (field === 'data') data.push(value);
+    });
+    if (!data.length) return;
+    var payload;
+    // A half-written data line is junk, not a reason to drop the stream.
+    try { payload = JSON.parse(data.join('\n')); } catch (e) { return; }
+    if (event === 'candidate') {
+        if (typeof payload.word !== 'string' || !payload.word) return;
+        if (typeof payload.gloss !== 'string') return;
+        ai_append({
+            word: payload.word,
+            gloss: payload.gloss,
+            dict: typeof payload.dict === 'number' ? payload.dict : null,
+            k_id: typeof payload.k_id === 'number' ? payload.k_id : null
+        });
+    } else if (event === 'done') {
+        ai_finish(seq, t0);
+    } else if (event === 'error') {
+        if (state.ai.status === 'loading') {
+            ai_error(payload && payload.message ? '查询失败：' + payload.message : '查询失败');
+        }
+    }
+}
+
+function ai_read(resp, seq, t0) {
+    if (!resp.body || !resp.body.getReader) {
+        // No streaming body: the whole reply is still a valid event stream.
+        return resp.text().then(function (text) {
+            if (seq !== state.ai.seq) return;
+            var rest = ai_feed(text, seq, t0);
+            if (rest.trim()) ai_block(rest, seq, t0);
+            ai_finish(seq, t0);
+        });
+    }
+    var reader = resp.body.getReader();
+    var decoder = new TextDecoder('utf-8');
+    var buf = '';
+    function pump() {
+        return reader.read().then(function (chunk) {
+            if (seq !== state.ai.seq) {
+                try { reader.cancel(); } catch (e) { }
+                return;
+            }
+            if (chunk.done) {
+                buf += decoder.decode();
+                buf = ai_feed(buf, seq, t0);
+                if (buf.trim()) ai_block(buf, seq, t0);
+                ai_finish(seq, t0);
+                return;
+            }
+            buf += decoder.decode(chunk.value, { stream: true });
+            buf = ai_feed(buf, seq, t0);
+            return pump();
+        });
+    }
+    return pump();
+}
+
+function ai_submit() {
+    var q = els.query.value.trim();
+    if (!q) {
+        ai_flash('请输入描述');
+        return;
+    }
+    if (q.length > 200) {
+        ai_flash('描述最长 200 字');
+        return;
+    }
+    var seq = ai_abort();
+    var ctrl = new AbortController();
+    state.ai.ctrl = ctrl;
+    state.ai.status = 'loading';
+    state.ai.items = [];
+    state.ai.firstAt = 0;
+    aiElapsed = 0;
+    aiNote = '';
+    clear_list();
+    ai_paint_status();
+    // Benchmarks read these marks; one entry per name so a later run cleanly
+    // replaces the previous one.
+    var t0 = performance.now();
+    if (window.performance && performance.mark) {
+        performance.clearMarks('ai:submit');
+        performance.clearMarks('ai:first-row');
+        performance.clearMarks('ai:done');
+        performance.mark('ai:submit');
+    }
+    fetch(mount('/api/ai/find'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ q: q }),
+        signal: ctrl.signal
+    }).then(function (resp) {
+        if (seq !== state.ai.seq) return;
+        if (!resp.ok) {
+            ai_error(ai_http_message(resp.status));
+            return;
+        }
+        return ai_read(resp, seq, t0);
+    }).catch(function (err) {
+        if (seq !== state.ai.seq) return;
+        if (err && err.name === 'AbortError') return;
+        state.ai.ctrl = null;
+        ai_error('查询失败：' + ((err && err.message) || '网络错误'));
+    });
+}
+
+function ai_enabled(on) {
+    on = !!on;
+    if (on === state.ai.mode) return;
+    if (on) {
+        aiSavedQuery = els.query.value;
+        state.ai.mode = true;
+        state.ai.status = 'idle';
+        state.ai.items = [];
+        state.ai.firstAt = 0;
+        aiNote = '';
+        clear_list();
+        ai_hint('描述你想表达的意思，按 Enter 查询英文');
+        document.body.classList.add('ai-mode');
+        els.query.value = '';
+        els.query.placeholder = '中文描述，如：在被窝里放屁';
+        ai_paint_status();
+        els.query.focus();
+        return;
+    }
+    ai_abort();
+    state.ai.mode = false;
+    state.ai.status = 'idle';
+    state.ai.items = [];
+    state.ai.firstAt = 0;
+    aiNote = '';
+    document.body.classList.remove('ai-mode');
+    els.query.placeholder = '';
+    // Back to the plain sidebar: original query word, original list.
+    els.query.value = aiSavedQuery;
+    state.query = aiSavedQuery.trim();
+    update_status();
+    search(state.query);
+    els.query.focus();
+}
+
+function toggle_ai() {
+    ai_enabled(!state.ai.mode);
+}
+
+function ai_copy(text) {
+    if (!text) return;
+    function done() {
+        ai_flash('已复制');
+        els.query.focus();
+    }
+    function fallback() {
+        // navigator.clipboard needs a secure context and a focused document;
+        // the hidden textarea keeps the copy path working without either.
+        var area = document.createElement('textarea');
+        area.value = text;
+        area.setAttribute('readonly', '');
+        area.style.position = 'fixed';
+        area.style.top = '-1000px';
+        document.body.appendChild(area);
+        area.select();
+        var ok = false;
+        try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+        document.body.removeChild(area);
+        if (ok) done(); else ai_flash('复制失败');
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, fallback);
+        return;
+    }
+    fallback();
+}
+
+// A dictionary hit opens the entry and leaves the AI list in place; a miss
+// copies the English so the answer is still usable outside prev.
+function ai_click(row) {
+    if (row.dataset.dict !== undefined && row.dataset.id !== undefined) {
+        pick(row.dataset.id, row.dataset.dict);
+        return;
+    }
+    ai_copy(row.dataset.word);
+}
+
 // ------------------------------------------------------------------ initials
 
 // The server returns exactly as many anchors as asked, evenly spaced with the
@@ -666,6 +995,8 @@ function bind_splitter() {
 function bind_events() {
     var timer = null;
     els.query.addEventListener('input', function () {
+        // AI 模式只在 Enter 时发请求，键击不产生任何流量。
+        if (state.ai.mode) return;
         clearTimeout(timer);
         timer = setTimeout(function () {
             search(els.query.value.trim());
@@ -673,6 +1004,26 @@ function bind_events() {
     });
 
     els.query.addEventListener('keydown', function (e) {
+        if (state.ai.mode) {
+            // 输入法组词期间的 Enter 是选词，不是提交。
+            if (e.key === 'Enter') {
+                if (e.isComposing) return;
+                e.preventDefault();
+                ai_submit();
+                return;
+            }
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                ai_enabled(false);
+                return;
+            }
+            // 候选行不参与普通列表的键盘导航。
+            if (e.key === 'ArrowDown' || e.key === 'ArrowUp' ||
+                e.key === 'PageDown' || e.key === 'PageUp') {
+                e.preventDefault();
+            }
+            return;
+        }
         if (e.key === 'ArrowDown') {
             move_active(1);
             e.preventDefault();
@@ -730,6 +1081,15 @@ function bind_events() {
                 }
             }
         }
+        // Esc leaves AI mode even when the caret is not in the search box
+        // (clicking a candidate row keeps focus there, but a stray click does
+        // not): abort the stream and bring the normal list back.
+        if (state.ai.mode && e.key === 'Escape' && els.dictPop.hidden &&
+            document.activeElement !== els.query) {
+            e.preventDefault();
+            ai_enabled(false);
+            return;
+        }
         // Some browsers/extensions refuse programmatic focus; typing while
         // no text field has the caret must still search, like a dictionary.
         if (els.dictPop.hidden && e.key.length === 1 && e.key !== ' ' &&
@@ -757,6 +1117,9 @@ function bind_events() {
         } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'm' || e.key === 'M')) {
             e.preventDefault();
             toggle_union();
+        } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'a' || e.key === 'A')) {
+            e.preventDefault();
+            toggle_ai();
         } else if (e.altKey && e.key === 'ArrowLeft') {
             e.preventDefault();
             go_history(-1);
@@ -777,11 +1140,17 @@ function bind_events() {
 
     els.list.addEventListener('click', function (e) {
         var row = e.target.closest('.word-row');
-        if (!row || !row.dataset.id) return;
+        if (!row) return;
+        if (state.ai.mode) {
+            if (row.classList.contains('ai')) ai_click(row);
+            return;
+        }
+        if (!row.dataset.id) return;
         pick(row.dataset.id, row.dataset.dict);
     });
 
     els.list.addEventListener('scroll', function () {
+        if (state.ai.mode) return;   // no paging in the AI list
         if (els.list.scrollTop + els.list.clientHeight >= els.list.scrollHeight - 48) {
             load_more();
         } else if (els.list.scrollTop <= 4) {
@@ -834,6 +1203,10 @@ function saved_dict_id() {
 }
 
 function update_status() {
+    if (state.ai.mode) {
+        ai_paint_status();
+        return;
+    }
     var d = current_dict();
     if (!d) return;
     state.total = d.count;
