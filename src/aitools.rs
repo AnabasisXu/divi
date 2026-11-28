@@ -82,7 +82,7 @@ pub(crate) struct Outcome {
     pub ok: bool,
     pub result: Value,
     pub summary: String,
-    pub citation: Option<Citation>,
+    pub citations: Vec<Citation>,
 }
 
 impl Outcome {
@@ -91,7 +91,7 @@ impl Outcome {
             ok: true,
             result: json!({"ok": true, "data": data}),
             summary,
-            citation: None,
+            citations: Vec::new(),
         }
     }
 
@@ -100,7 +100,7 @@ impl Outcome {
             ok: false,
             result: json!({"ok": false, "error": message}),
             summary: message.to_string(),
-            citation: None,
+            citations: Vec::new(),
         }
     }
 }
@@ -209,6 +209,7 @@ fn search(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
     // The top rows carry a short body so one search round is usually enough to
     // answer. Later rows stay light; the model can call get_entry for those.
     let mut items: Vec<Value> = Vec::with_capacity(rows.len());
+    let mut citations = Vec::new();
     for (at, row) in rows.iter().enumerate() {
         let mut item = json!({
             "dict": row.dict,
@@ -221,6 +222,12 @@ fn search(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
                 if let Some((text, truncated)) = read_entry(dict, row.k_id) {
                     item["text"] = json!(text);
                     item["truncated"] = json!(truncated);
+                    citations.push(Citation {
+                        dict: row.dict,
+                        k_id: row.k_id,
+                        word: row.word.clone(),
+                        name: row.name.clone(),
+                    });
                 }
             }
         }
@@ -237,7 +244,9 @@ fn search(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
         let more = if rows.len() > 3 { " …" } else { "" };
         format!("命中 {} 条：{}{more}", rows.len(), head.join("、"))
     };
-    Outcome::ok(json!({"items": items}), summary)
+    let mut outcome = Outcome::ok(json!({"items": items}), summary);
+    outcome.citations = citations;
+    outcome
 }
 
 /// Exact rows first, then prefix rows; one row per lowercased headword.
@@ -309,12 +318,12 @@ fn entry(dict: &Dict, k_id: u32) -> Outcome {
             "truncated": truncated,
         }}),
         summary: format!("{} · {} · {} 字", dict.name, word, chars),
-        citation: Some(Citation {
+        citations: vec![Citation {
             dict: dict.id,
             k_id,
             word,
             name: dict.name.clone(),
-        }),
+        }],
     }
 }
 

@@ -871,9 +871,7 @@ fn run_chat(
             "tool_call_id": call.id,
             "content": outcome.result.to_string(),
         }));
-        if let Some(citation) = outcome.citation {
-            citations.push(citation);
-        }
+        citations.extend(outcome.citations);
     }
 
     // Final turn: the tool round is over. Say so explicitly, because a model
