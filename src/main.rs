@@ -876,9 +876,16 @@ fn run_chat(
         }
     }
 
+    // Final turn: the tool round is over. Say so explicitly, because a model
+    // that still wants a tool otherwise writes the call markup into the answer.
+    messages.push(json!({
+        "role": "user",
+        "content": "工具调用已结束。现在只用自然语言回答，不要再调用工具，也不要输出任何工具标记。",
+    }));
+
     // Second and final provider call: stream, no further tool calls allowed.
     let mut streamed = false;
-    let result = ai::chat_stream(&cfg, &messages, &tools, &mut |chunk| {
+    let result = ai::chat_stream(&cfg, &messages, &json!([]), &mut |chunk| {
         if ttft_ms.is_none() {
             ttft_ms = Some(started.elapsed().as_millis() as u64);
         }
@@ -1970,9 +1977,18 @@ mod chat_tests {
         assert_eq!(second["stream"], true);
         assert_eq!(second["tool_choice"], "none");
         let messages = second["messages"].as_array().unwrap();
-        assert_eq!(messages.last().unwrap()["role"], "tool");
-        assert_eq!(messages.last().unwrap()["tool_call_id"], "call_1");
-        let tool_content = messages.last().unwrap()["content"].as_str().unwrap();
+        let tool_message = messages
+            .iter()
+            .rev()
+            .find(|message| message["role"] == "tool")
+            .unwrap();
+        assert_eq!(tool_message["tool_call_id"], "call_1");
+        assert_eq!(messages.last().unwrap()["role"], "user");
+        assert!(messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("不要再调用工具"));
+        let tool_content = tool_message["content"].as_str().unwrap();
         let result: Value = serde_json::from_str(tool_content).unwrap();
         assert_eq!(result["ok"], true);
         assert_eq!(result["data"]["items"], json!([]));

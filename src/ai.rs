@@ -275,6 +275,13 @@ fn chat_stream_with_timeout(
         if delta.is_empty() {
             continue;
         }
+        // A model that ignores tool_choice can serialize a call as DSML text.
+        // That is not an answer; surface it as an error instead of rendering it.
+        if delta.contains("｜｜DSML｜｜") {
+            return Err(AiError::Parse(
+                "provider emitted tool markup in the answer".to_string(),
+            ));
+        }
         on_delta(delta);
         count += 1;
     }
