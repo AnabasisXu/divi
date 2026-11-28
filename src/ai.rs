@@ -25,6 +25,9 @@ pub(crate) struct AiConfig {
     pub url: String,
     pub model: String,
     pub key: Option<String>,
+    /// `reasoning_effort` sent when set. Reasoning models otherwise spend the
+    /// whole token budget thinking and return no candidate.
+    pub reasoning: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -82,7 +85,11 @@ impl AiConfig {
             .ok()
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
-        Some(AiConfig { url, model, key })
+        let reasoning = std::env::var("PREV_AI_REASONING")
+            .ok()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+        Some(AiConfig { url, model, key, reasoning })
     }
 }
 
@@ -122,7 +129,7 @@ fn stream_with_timeout(
     on_candidate: &mut dyn FnMut(Candidate),
 ) -> Result<AiStats, AiError> {
     let started = Instant::now();
-    let request = json!({
+    let mut request = json!({
         "model": cfg.model,
         "stream": true,
         "max_tokens": 220,
@@ -130,8 +137,11 @@ fn stream_with_timeout(
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": description},
         ],
-    })
-    .to_string();
+    });
+    if let Some(reasoning) = cfg.reasoning.as_deref() {
+        request["reasoning_effort"] = json!(reasoning);
+    }
+    let request = request.to_string();
 
     let mut builder = agent(timeout)
         .post(&cfg.url)
@@ -373,6 +383,7 @@ mod tests {
             url: url.to_string(),
             model: "stub".to_string(),
             key: None,
+            reasoning: None,
         }
     }
 

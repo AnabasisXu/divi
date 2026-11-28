@@ -872,6 +872,7 @@ async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
         url: cfg.url,
         model: cfg.model,
         key: cfg.key,
+        reasoning: cfg.reasoning,
     };
     let task_description = description.clone();
     // `web::block` starts the blocking closure at once; the join handle is not
