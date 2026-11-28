@@ -1707,6 +1707,47 @@ def _(ctx):
         stub.stop()
 
 
+@test("ai", "config_file")
+def _(ctx):
+    stub = ChatStub(first_delay=0.02)
+    path = ctx.workdir / "divi-work.env"
+    path.write_text(
+        f"# test config\nPREV_AI_URL={stub.url}\nPREV_AI_MODEL=file-model\nPREV_AI_REASONING=none\n",
+        encoding="utf-8",
+    )
+    srv = None
+    try:
+        srv = ctx.server([ctx.fixture("basic")], extra=["--ai-config", str(path)])
+        stream = ai_chat(srv, chat_messages(("user", "配置文件测试")))
+        ai_expect_status(stream, 200)
+        events = ai_events(stream)
+    finally:
+        if srv:
+            srv.stop()
+        stub.stop()
+    eq(ai_answer(events), AI_FAST_TEXT, "file config answer")
+    eq(stub.requests[0]["body"].get("model"), "file-model", "file model")
+
+    # Environment variables override the same keys in the file.
+    stub2 = ChatStub(first_delay=0.02)
+    path.write_text(f"PREV_AI_URL={stub2.url}\nPREV_AI_MODEL=file-model\n", encoding="utf-8")
+    srv2 = None
+    try:
+        srv2 = ctx.server(
+            [ctx.fixture("basic")],
+            extra=["--ai-config", str(path)],
+            env={"PREV_AI_MODEL": "env-model"},
+        )
+        stream = ai_chat(srv2, chat_messages(("user", "环境变量覆盖")))
+        ai_expect_status(stream, 200)
+        ai_events(stream)
+    finally:
+        if srv2:
+            srv2.stop()
+        stub2.stop()
+    eq(stub2.requests[0]["body"].get("model"), "env-model", "env override model")
+
+
 @test("ai", "history_cap")
 def _(ctx):
     stub = ChatStub()

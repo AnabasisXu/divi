@@ -114,15 +114,33 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 
 ### 配置
 
-只读环境变量，不加命令行参数：
+复制模板，改 URL、模型和密钥来源：
 
 ```sh
-export PREV_AI_URL=http://127.0.0.1:11434/v1/chat/completions   # OpenAI 兼容的完整地址
-export PREV_AI_MODEL=qwen2.5:7b                                  # 模型名
-export PREV_AI_KEY=sk-...                                        # 可选，Bearer token
-export PREV_AI_REASONING=none                                    # 可选，推理模型需要
-prev dictionary.mdx
+cp divi-work.env.example divi-work.env
+prev dictionary.mdx --ai-config divi-work.env
 ```
+
+模板在仓库根目录：
+
+```
+divi-work.env.example
+```
+
+文件是 `KEY=VALUE` 形式，空行和整行 `#` 注释会被忽略。`${NAME}` 会从环境变量展开；变量不存在时按空值处理，因此密钥可以不写进文件：
+
+```sh
+export MOXUNA_API_KEY=sk-...
+PREV_AI_KEY=${MOXUNA_API_KEY}
+```
+
+不传 `--ai-config` 时，启动会依次找：
+
+1. 环境变量 `PREV_AI_CONFIG` 指向的文件
+2. 当前目录的 `divi-work.env`
+3. `%APPDATA%\prev\ai.env`，或 `$XDG_CONFIG_HOME/prev/ai.env`
+
+真实 `PREV_AI_*` 环境变量会覆盖文件里的同名项，方便容器或 systemd 临时改配置。
 
 `PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。单次 provider 调用超时固定 15 秒，不重试。
 

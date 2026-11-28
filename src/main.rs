@@ -278,6 +278,9 @@ struct AppState {
     /// blocking thread until the provider timeout, so the count is capped
     /// rather than queued.
     ai_slots: Arc<Semaphore>,
+    /// Loaded once from --ai-config or the default file, then overridden by
+    /// PREV_AI_* environment variables.
+    ai_config: Option<AiConfig>,
 }
 
 /// The shell page is base-agnostic: links are relative and the mount prefix is
@@ -969,7 +972,7 @@ async fn ai_chat(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
             return HttpResponse::BadRequest().json(json!({"error": message}));
         }
     };
-    let cfg = match AiConfig::from_env() {
+    let cfg = match state.ai_config.clone() {
         Some(cfg) => cfg,
         None => {
             return HttpResponse::ServiceUnavailable()
@@ -1309,19 +1312,21 @@ fn help() -> ! {
     println!(
         "prev — single-file MDict (.mdx) viewer\n\
          \n\
-         usage: prev <path>... [-g GROUP]... [--port N] [--base PATH]\n\
+         usage: prev <path>... [-g GROUP]... [--ai-config FILE] [--port N] [--base PATH]\n\
          \n\
-         \x20 <path>          .mdx file, or a directory searched for *.mdx\n\
-         \x20 -g, --group NAME add the paths listed in NAME.txt\n\
-         \x20 --port N        listen port on 127.0.0.1 (default 3030)\n\
-         \x20 --base PATH     public mount prefix (default /mdx-preview)\n\
-         \x20 -h, --help      show this help\n\
-         \x20 -V, --version   print the version\n\
+         \x20 <path>            .mdx file, or a directory searched for *.mdx\n\
+         \x20 -g, --group NAME   add the paths listed in NAME.txt\n\
+         \x20 --ai-config FILE   read PREV_AI_* from an env-style file\n\
+         \x20 --port N          listen port on 127.0.0.1 (default 3030)\n\
+         \x20 --base PATH       public mount prefix (default /mdx-preview)\n\
+         \x20 -h, --help        show this help\n\
+         \x20 -V, --version     print the version\n\
          \n\
          groups: NAME.txt under $PREVIEW_GROUP_DIR, else %APPDATA%\\prev\\groups\n\
          (POSIX: $XDG_CONFIG_HOME/prev/groups); one path per line, # comments,\n\
          relative paths resolve against the group file. -g repeats.\n\
-         env: PREVIEW_BASE is the default when --base is absent"
+         env: PREVIEW_BASE is the default when --base is absent; PREV_AI_CONFIG\n\
+         names a default AI config file; real PREV_AI_* variables override it"
     );
     std::process::exit(0);
 }
@@ -1505,12 +1510,35 @@ fn spawn_watcher(dirs: Vec<(PathBuf, Vec<usize>)>, tx: broadcast::Sender<String>
     });
 }
 
+/// Explicit PREV_AI_CONFIG wins, then ./divi-work.env, then the per-user config
+/// directory used by dictionary groups.
+fn default_ai_config() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
+        return Some(PathBuf::from(path));
+    }
+    let local = PathBuf::from("divi-work.env");
+    if local.is_file() {
+        return Some(local);
+    }
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+        });
+    let path = base.join("prev").join("ai.env");
+    path.is_file().then_some(path)
+}
+
 #[actix_web::main]
 async fn main() -> std::io::Result<()> {
     let mut inputs: Vec<String> = Vec::new();
     let mut groups: Vec<String> = Vec::new();
     let mut port: u16 = 3030;
     let mut base = std::env::var("PREVIEW_BASE").unwrap_or_else(|_| "/mdx-preview".into());
+    let mut ai_config_path: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1522,6 +1550,9 @@ async fn main() -> std::io::Result<()> {
             }
             "--base" | "-b" => base = args.next().unwrap_or_else(|| usage()),
             "--group" | "-g" => groups.push(args.next().unwrap_or_else(|| usage())),
+            "--ai-config" => {
+                ai_config_path = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())))
+            }
             "--help" | "-h" => help(),
             "--version" | "-V" => version(),
             _ => inputs.push(a),
@@ -1577,6 +1608,20 @@ async fn main() -> std::io::Result<()> {
         println!("prev: {} dictionaries, {total} entries", dicts.len());
     }
 
+    let ai_path = ai_config_path.or_else(default_ai_config);
+    let ai_config = match AiConfig::load(ai_path.as_deref()) {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("prev: {error}");
+            std::process::exit(2);
+        }
+    };
+    if let Some(path) = ai_path.as_deref() {
+        if ai_config.is_some() {
+            println!("prev: AI config {}", path.display());
+        }
+    }
+
     let (tx, _rx) = broadcast::channel(32);
     let mut watch: Vec<(PathBuf, Vec<usize>)> = Vec::new();
     for dict in &dicts {
@@ -1599,6 +1644,7 @@ async fn main() -> std::io::Result<()> {
         dicts,
         tx,
         ai_slots: Arc::new(Semaphore::new(AI_SLOTS)),
+        ai_config,
     });
     let listening = format!("listening on http://127.0.0.1:{port}{base}/");
     let server = HttpServer::new(move || {

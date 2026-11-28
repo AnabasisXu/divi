@@ -6,7 +6,10 @@
 //! testable against a raw TCP stub and free of actix and dictionary types.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
 use std::io::{self, BufRead, BufReader};
+use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
@@ -15,7 +18,8 @@ const MAX_ANSWER_TOKENS: u64 = 900;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Provider endpoint, read from the environment once per request.
+/// Provider endpoint, read from an env-style file and the environment.
+#[derive(Clone)]
 pub(crate) struct AiConfig {
     /// Complete `chat/completions` URL.
     pub url: String,
@@ -72,30 +76,110 @@ impl AiError {
 }
 
 impl AiConfig {
-    /// `PREV_AI_URL` and `PREV_AI_MODEL` are both required; `PREV_AI_KEY` and
-    /// `PREV_AI_REASONING` are optional. Any required value missing or blank
-    /// keeps the feature off.
-    pub fn from_env() -> Option<AiConfig> {
-        let url = std::env::var("PREV_AI_URL").ok()?.trim().to_string();
-        let model = std::env::var("PREV_AI_MODEL").ok()?.trim().to_string();
-        if url.is_empty() || model.is_empty() {
-            return None;
+    /// Load an env-style file, then let real environment variables override
+    /// it. `PREV_AI_URL` and `PREV_AI_MODEL` are required; key and reasoning
+    /// are optional. Any required value missing or blank turns the feature off.
+    pub fn load(path: Option<&Path>) -> Result<Option<AiConfig>, String> {
+        let mut values: HashMap<String, String> = HashMap::new();
+        if let Some(path) = path {
+            let text = fs::read_to_string(path)
+                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            for (key, value) in parse_env(&text) {
+                values.insert(key, value);
+            }
         }
-        let key = std::env::var("PREV_AI_KEY")
-            .ok()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
-        let reasoning = std::env::var("PREV_AI_REASONING")
-            .ok()
-            .map(|k| k.trim().to_string())
-            .filter(|k| !k.is_empty());
-        Some(AiConfig {
+        for key in [
+            "PREV_AI_URL",
+            "PREV_AI_MODEL",
+            "PREV_AI_KEY",
+            "PREV_AI_REASONING",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                values.insert(key.to_string(), value);
+            }
+        }
+        let url = values
+            .get("PREV_AI_URL")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default();
+        let model = values
+            .get("PREV_AI_MODEL")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default();
+        if url.is_empty() || model.is_empty() {
+            return Ok(None);
+        }
+        let key = values
+            .get("PREV_AI_KEY")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let reasoning = values
+            .get("PREV_AI_REASONING")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        Ok(Some(AiConfig {
             url,
             model,
             key,
             reasoning,
-        })
+        }))
     }
+}
+
+/// `KEY=VALUE` lines. Blank lines and full-line `#` / `;` comments are
+/// ignored; an optional `export ` prefix and one pair of matching quotes are
+/// stripped; `${NAME}` is replaced from the environment (missing names become
+/// empty, so an unset key stays unconfigured).
+fn parse_env(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let line = line.strip_prefix("export ").unwrap_or(line).trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+            continue;
+        }
+        let mut value = value.trim().to_string();
+        if value.len() >= 2 {
+            let first = value.as_bytes()[0] as char;
+            let last = value.as_bytes()[value.len() - 1] as char;
+            if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+                value = value[1..value.len() - 1].to_string();
+            }
+        }
+        out.push((key.to_string(), expand_vars(&value)));
+    }
+    out
+}
+
+fn expand_vars(value: &str) -> String {
+    expand_with(value, |name| std::env::var(name).ok())
+}
+
+fn expand_with<F: Fn(&str) -> Option<String>>(value: &str, lookup: F) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(at) = rest.find("${") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let Some(end) = after.find('}') else {
+            out.push_str(&rest[at..]);
+            return out;
+        };
+        let name = &after[..end];
+        if let Some(found) = lookup(name) {
+            out.push_str(&found);
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Request body shared by both rounds. Tools are always offered; the second
@@ -431,6 +515,35 @@ mod tests {
         assert_eq!(got.tool_calls[0].args["query"], "Dutch oven");
         assert_eq!(got.tool_calls[1].args, Value::Null);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn env_file_parses_quotes_and_comments() {
+        let got = parse_env(
+            "# comment\n\
+             ; other comment\n\
+             PREV_AI_URL = \"https://example.test/v1\"\n\
+             export PREV_AI_MODEL='m'\n\
+             not a pair\n\
+             lower_key = nope\n",
+        );
+        assert_eq!(
+            got,
+            vec![
+                ("PREV_AI_URL".to_string(), "https://example.test/v1".to_string()),
+                ("PREV_AI_MODEL".to_string(), "m".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn env_file_expands_variables() {
+        assert_eq!(
+            expand_with("a${X}b", |name| (name == "X").then(|| "Y".to_string())),
+            "aYb"
+        );
+        assert_eq!(expand_with("${MISSING}", |_| None), "");
+        assert_eq!(expand_with("keep ${unclosed", |_| None), "keep ${unclosed");
     }
 
     #[test]
