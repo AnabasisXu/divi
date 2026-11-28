@@ -589,6 +589,7 @@ var aiRefs = null;
 var AI_TOOL_LABEL = {
     list_dictionaries: '词典列表',
     search_words: '搜索词头',
+    search_entries: '筛选词条',
     get_entry: '读取词条',
     lookup_word: '查词'
 };

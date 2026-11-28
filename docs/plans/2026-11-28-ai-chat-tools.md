@@ -114,7 +114,8 @@ data: {"rounds":2,"tool_calls":3,"ttft_ms":1180,"total_ms":2860}
 | 工具 | 参数 | 返回 | 说明 |
 |---|---|---|---|
 | `list_dictionaries` | 无 | `[{id,name,count}]` | 让模型知道有哪些词典 |
-| `search_words` | `query`, `dict?`, `limit?` | `[{dict,name,k_id,word}]` | 按词头子串搜索，最多 10 条 |
+| `search_words` | `query`, `dict?`, `limit?` | `[{dict,name,k_id,word}]` | 按词头精确与前缀搜索，最多 10 条 |
+| `search_entries` | `headword_prefix`, `text?`, `dict?`, `limit?`, `offset?` | `[{dict,name,k_id,word,snippet}]` 加 `total`、`scanned`、`has_more` | 在词头前缀内筛正文，例如 `MT` 加 `现金` |
 | `get_entry` | `dict`, `k_id` | `{dict,name,word,text,truncated}` | 正文去 HTML，截断 1200 字 |
 | `lookup_word` | `word`, `dict?` | `get_entry` 或 `{found:false}` | 精确匹配，大小写变体 |
 
@@ -376,3 +377,23 @@ data: {"message":"provider timeout","partial":true}
 同一问题在旧的单轮反查里约 1.2 秒。对话模式慢一倍以上，原因是多了一次 provider 调用和一轮工具执行。词典工具本身是毫秒级。
 
 要压回 1.5 秒以内，只能走无工具的快路径，或者换首 token 更快的 provider。当前实现优先保证回答基于词典正文。
+
+
+## 17. 筛选项实测
+
+用户案例：`只显示和现金有关的 10 个 MT 报文`。
+
+调用：
+
+```
+search_entries {"headword_prefix":"MT","text":"现金","limit":10}
+```
+
+结果：
+
+- 扫描 632 个 MT 词头，命中 82 条
+- 返回前 10 条，带正文片段
+- 10 个引用按钮，点击打开对应词条
+- 公网首个片段 2641 ms，完整回答 4642 ms，1 次工具调用
+
+同一个问题在旧工具集上失败，因为 `search_words("MT")` 只返回前 10 个词头，`search_words("cash")` 只查词头，无法在 632 个 MT 词条里按正文筛选。

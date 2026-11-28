@@ -1940,7 +1940,7 @@ mod chat_tests {
             .as_str()
             .unwrap()
             .contains("已加载词典"));
-        assert_eq!(body["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 5);
     }
 
     /// One tool round: status, tool, streamed deltas, done, two calls.

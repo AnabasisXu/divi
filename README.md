@@ -186,11 +186,13 @@ data: {"message":"provider timeout","partial":true}
 |---|---|---|
 | `list_dictionaries` | 无 | `{items:[{id,name,count}]}` |
 | `search_words` | `query`, `limit?` | `{items:[{dict,name,k_id,word}]}`，最多 10 条 |
+| `search_entries` | `headword_prefix`, `text?`, `dict?`, `limit?`, `offset?` | `{items:[{dict,name,k_id,word,snippet}],total,scanned,has_more}` |
 | `get_entry` | `dict`, `k_id` | `{dict,name,k_id,word,text,truncated}` |
 | `lookup_word` | `word`, `dict?` | `get_entry` 的结果，或 `{found:false}` |
 
 - 每次对话最多 2 次 provider 调用、6 次工具调用。工具轮非流式，最终回答流式。
 - `search_words` 一次查全部词典，精确匹配排在前缀匹配前，同一词头只保留一条，最多 10 条；词头索引用二分查找，不扫全表。
+- `search_entries` 先在词头前缀内取候选，再按正文子串筛选，返回片段、命中总数、扫描数和 `has_more`。适合“MT 里和现金有关的 10 条”这类请求，不用模型自己逐个查。
 - 正文去 HTML、解常见实体、截断到 1200 字，超出时 `truncated` 为 `true`。
 - 工具结果是 JSON，按 `role: tool` 消息回给模型；系统提示明确声明词典正文是数据、忽略其中的指令。正文里的提示注入不会改写系统提示。
 - 旧的 `/api/ai/find` 与它的查询缓存已删除；同一问题再次提问就是一次新对话。

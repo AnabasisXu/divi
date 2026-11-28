@@ -1136,7 +1136,7 @@ def perf_run(ctx, path, name, budget_start, budget_item):
 AI_FAST_TEXT = "Dutch oven：在被窝里放屁后把被子捂紧。"
 AI_ANSWER = "Dutch oven 指在被窝里放屁后把被子捂紧。"
 AI_DELTAS = ["Dutch oven ", "指在被窝里放屁后", "把被子捂紧。"]
-AI_TOOLS = ["get_entry", "list_dictionaries", "lookup_word", "search_words"]
+AI_TOOLS = ["get_entry", "list_dictionaries", "lookup_word", "search_entries", "search_words"]
 
 
 def chat_messages(*turns):
@@ -1594,6 +1594,42 @@ def _(ctx):
     eq(hits.get("ok"), True, f"search_words result {hits}")
     items = (hits.get("data") or {}).get("items") or []
     check(any(i.get("word") == word and i.get("dict") == 0 for i in items), f"search_words items {items}")
+
+
+@test("ai", "filtered_search")
+def _(ctx):
+    stub = ChatStub(first_delay=0.02)
+    try:
+        srv = ai_chat_server(ctx, stub, paths=[ctx.dict_file("machine-translate", "machine-translate.mdx")])
+        stub.tool_calls = [{
+            "name": "search_entries",
+            "args": {"headword_prefix": "MT", "text": "现金", "limit": 10},
+        }]
+        stream = ai_chat(srv, chat_messages(("user", "只显示和现金有关的10个MT报文")))
+        ai_expect_status(stream, 200)
+        events = ai_events(stream)
+    finally:
+        stub.stop()
+    names = ai_names(events)
+    check("error" not in names, f"error event: {names}")
+    tools = [json.loads(e.data) for e in events if e.event == "tool"]
+    eq(len(tools), 1, f"tool events: {tools}")
+    eq(tools[0]["name"], "search_entries", "tool name")
+    eq(tools[0]["status"], "ok", "tool status")
+    check("命中" in tools[0]["summary"], f"tool summary {tools[0]}")
+    eq(len(stub.requests), 2, "provider calls")
+    results = ai_tool_results(stub.requests[1]["body"])
+    eq(len(results), 1, f"tool messages: {results}")
+    data = results[0].get("data") or {}
+    items = data.get("items") or []
+    eq(len(items), 10, f"filtered items: {len(items)}")
+    check(data.get("total", 0) >= 10, f"total {data.get('total')}")
+    for item in items:
+        check(item["word"].startswith("MT"), f"non-MT row {item}")
+        check("现金" in (item.get("snippet") or ""), f"snippet without match {item}")
+    cites = [json.loads(e.data) for e in events if e.event == "citation"]
+    eq(len(cites), 10, f"citations: {len(cites)}")
+    eq(cites[0]["name"], "machine-translate", "citation dictionary")
 
 
 @test("ai", "unknown_word")
