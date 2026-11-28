@@ -513,6 +513,7 @@ function union_hint() {
 
 function set_union(on) {
     on = !!on;
+    if (on && state.dicts.length < 2) return;   // nothing to merge
     if (on === state.union) return;
     state.union = on;
     state.listDict = on ? -1 : state.dict;
