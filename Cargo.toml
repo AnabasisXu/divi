@@ -23,6 +23,7 @@ encoding_rs = "0.8"
 percent-encoding = "2"
 memmap2 = "0.9"
 notify = "6"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [profile.release]
 opt-level = "s"

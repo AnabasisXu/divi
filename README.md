@@ -104,6 +104,63 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 - **线程**：会构建索引的处理（词条渲染、lookup、全部 WebSocket 方法）走 `web::block` 阻塞池，构建期间 async worker 仍能响应其他请求
 - **路由形状**：`dict_base()` 生成 `{base}/api/d/{id}/{kind}/`，`dict_from_referer()` 读同一个 `DICT_SEGMENT` 常量，两侧不会各写一份
 
+## AI 查词（反向词典）
+
+用一段中文描述找英语单词或固定搭配：输入「在被子里放屁，还把被子盖住」，第一条候选通常是 `Dutch oven`。
+
+这个功能**默认关闭**：不设 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时 `prev` 完全不联网，`POST {base}/api/ai/find` 返回 503。没有内置模型。
+
+### 配置
+
+只读环境变量，不加命令行参数：
+
+```sh
+export PREV_AI_URL=http://127.0.0.1:11434/v1/chat/completions   # OpenAI 兼容的完整地址
+export PREV_AI_MODEL=qwen2.5:7b                                  # 模型名
+export PREV_AI_KEY=sk-...                                        # 可选，Bearer token
+prev dictionary.mdx
+```
+
+`PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。超时固定 15 秒，候选固定 5 条，不重试、不带多轮上下文。
+
+**隐私**：查询的描述会原样发给配置的 provider。用云端服务等于把查询内容交给对方，README 不替你做这个决定。
+
+### 接口
+
+```
+POST {base}/api/ai/find
+Content-Type: application/json
+
+{"q":"在被子里放屁，还把被子盖住"}
+```
+
+`q` 去掉首尾空白后 1–200 字符，否则 400。响应是 `text/event-stream`（`Cache-Control: no-store`），事件按候选到达顺序逐条 flush：
+
+```
+event: candidate
+data: {"word":"Dutch oven","gloss":"在被窝里放屁后把被子捂紧","dict":0,"k_id":42}
+
+event: done
+data: {"count":5,"cached":false,"ttft_ms":410,"provider_ms":812}
+```
+
+- `dict` 与 `k_id` 是按加载顺序第一个精确命中（忽略大小写）的词典下标与词条 id；没命中时两者都是 `null`。候选按原样、全小写、首字母大写、全大写四种形态各查一次词头索引（二分查找），不扫词表，所以大词典上的未命中也是常数代价。
+- 最多 5 条；凑满即断开 provider 连接。
+- 服务端按 provider 的 SSE `delta.content` 增量拼接，每遇到换行就解析一行 NDJSON（`{"word","gloss"}`）。整段回复里没有任何一行能解析时，才把全文去掉代码围栏后当作 JSON 数组再解析一次。
+- 同一个描述再次查询走进程内缓存（32 条，FIFO）：立刻重放全部候选，`done` 里 `cached` 为 `true`、`ttft_ms` 为 0。
+
+错误分两段：还没写出任何字节就给状态码——未配置 503、`q` 非法 400、provider 连不上 502；已经开始写事件则发一条 `error` 事件，`partial` 表示之前是否已送出候选：
+
+```
+event: error
+data: {"message":"provider timeout","partial":true}
+```
+
+### 实现
+
+- `src/ai.rs`：ureq（rustls，keep-alive 连接池）调用 provider，解析 SSE 与 NDJSON，超时/状态码/解析错误分类；不依赖 actix，可对着本地 TCP stub 单测。
+- `src/main.rs`：校验、SSE 输出、缓存、词典命中解析。provider 读取与每次命中解析在 `web::block` 阻塞池里做，async worker 不受影响。
+
 ## 性能（Linux 实测：Debian 13，4 vCPU，8 GB）
 
 | 词典 | 词条 | 启动 | 常驻内存 (RSS) | 取词条 p50 | 搜索 p50 |

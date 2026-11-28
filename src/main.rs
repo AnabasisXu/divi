@@ -6,21 +6,25 @@
 //! Everything is in this one binary: the MDX v2 reader, the embedded web UI,
 //! and the HTTP/WebSocket server.
 
+mod ai;
 mod mdict;
 
 use actix_web::http::StatusCode;
-use actix_web::{get, web, App, HttpRequest, HttpResponse, HttpServer, Responder};
+use actix_web::web::Bytes;
+use actix_web::{get, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder};
 use actix_ws::Message;
+use ai::{AiConfig, AiError, AiStats, Candidate};
 use futures_util::StreamExt;
 use mdict::{load_resources, norm_res, open, Mdx, Resources};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
-use tokio::sync::broadcast;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc};
 
 const INDEX_HTML: &str = include_str!("static/index.html");
 const ITEM_HTML: &str = include_str!("static/item.html");
@@ -268,6 +272,9 @@ struct AppState {
     /// the async worker keeps serving other requests.
     dicts: Vec<Arc<Dict>>,
     tx: broadcast::Sender<String>,
+    /// Last 32 AI queries, keyed by the trimmed description. FIFO, not LRU: a
+    /// repeat of any recent query is a hit until 32 newer ones push it out.
+    ai_cache: Mutex<VecDeque<(String, Vec<Candidate>)>>,
 }
 
 /// The shell page is base-agnostic: links are relative and the mount prefix is
@@ -294,6 +301,7 @@ async fn root_redirect() -> impl Responder {
 
 fn routes(cfg: &mut web::ServiceConfig) {
     cfg.service(index_page)
+        .service(ai_find)
         .service(parser)
         .service(item)
         .service(lookup)
@@ -613,6 +621,268 @@ fn dict_from_referer(referer: &str) -> Option<usize> {
         .take_while(|c| c.is_ascii_digit())
         .collect();
     digits.parse().ok()
+}
+
+// ---------------------------------------------------------------- ai lookup
+
+const AI_CACHE_ENTRIES: usize = 32;
+/// Upper bound on the wait for the provider's first message. The provider call
+/// itself gives up after 15 s; this only covers a task that never reports.
+const AI_FIRST_MSG_WAIT: Duration = Duration::from_secs(16);
+
+/// One candidate plus the dictionary entry it resolved to, if any.
+struct AiHit {
+    word: String,
+    gloss: String,
+    dict: Option<usize>,
+    k_id: Option<u32>,
+}
+
+/// What the blocking provider task sends to the response stream.
+enum AiMsg {
+    Candidate(AiHit),
+    End {
+        candidates: Vec<Candidate>,
+        stats: Result<AiStats, AiError>,
+    },
+}
+
+/// Exact, case-insensitive headword match against the first loaded dictionary.
+///
+/// The index is case-sensitive, so the candidate is tried as-is and in the
+/// three common case shapes. Every attempt is a binary search: a miss costs the
+/// same on a ten-thousand-word and a million-word dictionary, which the
+/// filtered-page fallback could not promise.
+fn resolve_candidate(dicts: &[Arc<Dict>], word: &str) -> (Option<usize>, Option<u32>) {
+    let lower = word.to_lowercase();
+    let title = title_case(&lower);
+    let upper = word.to_uppercase();
+    for dict in dicts {
+        for form in [word, lower.as_str(), title.as_str(), upper.as_str()] {
+            if let Some(k_id) = dict.mdx.find(form) {
+                return (Some(dict.id), Some(k_id));
+            }
+        }
+    }
+    (None, None)
+}
+
+/// First character upper, the rest lower: the headword shape a provider is most
+/// likely to return for a lowercase index entry.
+fn title_case(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars.as_str().to_lowercase().chars()).collect(),
+        None => String::new(),
+    }
+}
+
+fn cache_get(state: &AppState, key: &str) -> Option<Vec<Candidate>> {
+    let cache = state.ai_cache.lock().unwrap_or_else(|e| e.into_inner());
+    cache
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+}
+
+fn cache_put(state: &AppState, key: String, candidates: Vec<Candidate>) {
+    let mut cache = state.ai_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.iter().any(|(k, _)| *k == key) {
+        return;
+    }
+    if cache.len() >= AI_CACHE_ENTRIES {
+        cache.pop_front();
+    }
+    cache.push_back((key, candidates));
+}
+
+fn sse_event(name: &str, data: Value) -> Bytes {
+    Bytes::from(format!("event: {name}\ndata: {data}\n\n"))
+}
+
+fn sse_response<S>(stream: S) -> HttpResponse
+where
+    S: futures_util::Stream<Item = Result<Bytes, actix_web::Error>> + 'static,
+{
+    HttpResponse::Ok()
+        .content_type("text/event-stream; charset=utf-8")
+        .insert_header(("Cache-Control", "no-store"))
+        .insert_header(("X-Accel-Buffering", "no"))
+        .streaming(stream)
+}
+
+/// A reply that is only an error event: no bytes were written before it.
+fn error_only_response(error: AiError) -> HttpResponse {
+    let events = vec![Ok::<Bytes, actix_web::Error>(sse_event(
+        "error",
+        json!({"message": error.message(), "partial": false}),
+    ))];
+    sse_response(futures_util::stream::iter(events))
+}
+
+fn candidate_event(word: String, gloss: String, hit: (Option<usize>, Option<u32>)) -> Bytes {
+    sse_event(
+        "candidate",
+        json!({"word": word, "gloss": gloss, "dict": hit.0, "k_id": hit.1}),
+    )
+}
+
+fn render_msg(msg: AiMsg, state: &AppState, description: &str) -> Bytes {
+    match msg {
+        AiMsg::Candidate(hit) => candidate_event(hit.word, hit.gloss, (hit.dict, hit.k_id)),
+        AiMsg::End { candidates, stats } => match stats {
+            Ok(stats) => {
+                let count = candidates.len();
+                cache_put(state, description.to_string(), candidates);
+                sse_event(
+                    "done",
+                    json!({
+                        "count": count,
+                        "cached": false,
+                        "ttft_ms": stats.ttft_ms,
+                        "provider_ms": stats.provider_ms,
+                    }),
+                )
+            }
+            Err(error) => {
+                let partial = !candidates.is_empty();
+                sse_event(
+                    "error",
+                    json!({"message": error.message(), "partial": partial}),
+                )
+            }
+        },
+    }
+}
+
+/// Blocking provider task: one call, one message per candidate, then the end.
+/// Dropping the receiver only makes `send` fail; the stream still stops itself
+/// at five candidates or at the provider timeout.
+fn run_stream(
+    cfg: AiConfig,
+    description: &str,
+    dicts: Vec<Arc<Dict>>,
+    tx: mpsc::UnboundedSender<AiMsg>,
+) {
+    let mut candidates = Vec::new();
+    let result = ai::stream(&cfg, description, &mut |candidate| {
+        let hit = resolve_candidate(&dicts, &candidate.word);
+        let _ = tx.send(AiMsg::Candidate(AiHit {
+            word: candidate.word.clone(),
+            gloss: candidate.gloss.clone(),
+            dict: hit.0,
+            k_id: hit.1,
+        }));
+        candidates.push(candidate);
+    });
+    let _ = tx.send(AiMsg::End {
+        candidates,
+        stats: result,
+    });
+}
+
+/// Cache hit: replay every candidate at once, then `done` with `ttft_ms` 0.
+async fn cached_response(state: &web::Data<AppState>, candidates: Vec<Candidate>) -> HttpResponse {
+    let dicts = state.dicts.clone();
+    let resolved = web::block(move || {
+        candidates
+            .into_iter()
+            .map(|c| {
+                let hit = resolve_candidate(&dicts, &c.word);
+                (c.word, c.gloss, hit)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await;
+    let Ok(resolved) = resolved else {
+        return HttpResponse::InternalServerError().json(json!({"error": "ai lookup failed"}));
+    };
+    let count = resolved.len();
+    let mut events: Vec<Result<Bytes, actix_web::Error>> = resolved
+        .into_iter()
+        .map(|(word, gloss, hit)| Ok(candidate_event(word, gloss, hit)))
+        .collect();
+    events.push(Ok(sse_event(
+        "done",
+        json!({"count": count, "cached": true, "ttft_ms": 0, "provider_ms": 0}),
+    )));
+    sse_response(futures_util::stream::iter(events))
+}
+
+/// Streaming reply: `first` is already in hand, the rest arrive over `rx`. Each
+/// message becomes one chunk, so nothing waits for the whole provider reply.
+fn live_response(
+    state: web::Data<AppState>,
+    description: String,
+    rx: mpsc::UnboundedReceiver<AiMsg>,
+    first: AiMsg,
+) -> HttpResponse {
+    let stream = futures_util::stream::unfold((rx, Some(first)), move |(mut rx, first)| {
+        let state = state.clone();
+        let description = description.clone();
+        async move {
+            let msg = match first {
+                Some(msg) => msg,
+                None => rx.recv().await?,
+            };
+            let bytes = render_msg(msg, &state, &description);
+            Some((Ok::<Bytes, actix_web::Error>(bytes), (rx, None)))
+        }
+    });
+    sse_response(stream)
+}
+
+/// Reverse lookup: a Chinese description in, up to five English candidates out,
+/// each forwarded as soon as it parses.
+#[post("/api/ai/find")]
+async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResponse {
+    let q = body.get("q").and_then(Value::as_str).unwrap_or("").trim();
+    let len = q.chars().count();
+    if len == 0 || len > 200 {
+        return HttpResponse::BadRequest().json(json!({"error": "q must be 1 to 200 characters"}));
+    }
+    let cfg = match AiConfig::from_env() {
+        Some(cfg) => cfg,
+        None => {
+            return HttpResponse::ServiceUnavailable()
+                .json(json!({"error": AiError::NotConfigured.message()}));
+        }
+    };
+
+    if let Some(candidates) = cache_get(&state, q) {
+        return cached_response(&state, candidates).await;
+    }
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let dicts = state.dicts.clone();
+    let description = q.to_string();
+    let task_cfg = AiConfig {
+        url: cfg.url,
+        model: cfg.model,
+        key: cfg.key,
+    };
+    let task_description = description.clone();
+    // `web::block` starts the blocking closure at once; the join handle is not
+    // awaited because the channel carries every result.
+    let _ = web::block(move || run_stream(task_cfg, &task_description, dicts, tx));
+
+    // Nothing has been written yet, so the first message still decides between
+    // a status code (provider unreachable) and a stream.
+    let first = match actix_web::rt::time::timeout(AI_FIRST_MSG_WAIT, rx.recv()).await {
+        Ok(Some(msg)) => msg,
+        Ok(None) => {
+            return HttpResponse::InternalServerError().json(json!({"error": "ai task failed"}))
+        }
+        Err(_) => return error_only_response(AiError::Timeout),
+    };
+    match first {
+        AiMsg::End {
+            stats: Err(error), ..
+        } if error.unreachable() => {
+            HttpResponse::BadGateway().json(json!({"error": error.message()}))
+        }
+        msg => live_response(state, description, rx, msg),
+    }
 }
 
 #[get("/dist/{path:.*}")]
@@ -1200,7 +1470,11 @@ async fn main() -> std::io::Result<()> {
         }
     }
     spawn_watcher(watch, tx.clone());
-    let state = web::Data::new(AppState { dicts, tx });
+    let state = web::Data::new(AppState {
+        dicts,
+        tx,
+        ai_cache: Mutex::new(VecDeque::new()),
+    });
     let listening = format!("listening on http://127.0.0.1:{port}{base}/");
     let server = HttpServer::new(move || {
         App::new()
