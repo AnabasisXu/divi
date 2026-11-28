@@ -92,7 +92,7 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 - **解析**：单文件内实现 MDict v2/v1 读取，`Encrypted=2` 的 key block info 用 RIPEMD128 + 滚动 XOR 还原
 - **启动**：只 `mmap` 文件和解析头部、记录块目录；key 段（词头表）在首次使用该词典时才解压，`.mdd` 索引在首次取资源时才建立。因此目录模式下加载几十部词典也只有毫秒级启动开销
 - **内存**：词头索引与记录块目录常驻，正文按需解压；未被浏览过的词典只占一个 mmap
-- **联合查词**：WebSocket 的 `dict` 传 `-1` 表示「全部词典」，`suggest_words` 会把每部词典的前 `PAGE_SIZE` 条命中按词头归并（同一词头按词典序），每条带上是第几部词典；其它方法仍要求具体词典
+- **联合查词**：WebSocket 的 `dict` 传 `-1` 表示「全部词典」，`suggest_words` 会把每部词典的前 `PAGE_SIZE` 条命中按词头归并（同一词头按词典序），每条带上是第几部词典；其它方法仍要求具体词典。某部词典读不出来（如 LZO 压缩尚不支持）时跳过它并在回包里列出 `failed`，状态栏提示「N 部不可用」，不会让整次联合查询失败
 - **多词典**：词条 id 是词典内序号 + 1，所有接口带词典下标——`/api/d/{dict}/item/{k_id}`、`/api/d/{dict}/lookup/{word}`、`/api/d/{dict}/res/{path}`；WebSocket 请求体增加 `dict` 字段。`/api/parser` 返回 `{dicts:[{id,name,count,path}]}`
 - **编码**：按头部 `Encoding` 用 `encoding_rs` 解码（UTF-8 / GBK / Big5 / Shift_JIS …），UTF-16 走单独分支
 - **重定向**：`@@@LINK=目标词头` 在请求时解析（最多 16 跳，带环检测），只在本词典内跳转

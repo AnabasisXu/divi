@@ -847,13 +847,20 @@ fn rpc_suggest_union(state: &AppState, params: &Value) -> Result<Value, String> 
     }
     let desc = param_bool(params, 2);
     let mut items = Vec::new();
+    let mut failed = Vec::new();
     for dict in &state.dicts {
-        let (hits, _) = dict.mdx.suggest_page(q, 0, PAGE_SIZE, desc)?;
-        for (word, k) in hits {
-            items.push((word, k, dict.id));
+        // One unreadable dictionary (an unsupported compression, a damaged
+        // block) must not take the whole union down; it is reported instead.
+        match dict.mdx.suggest_page(q, 0, PAGE_SIZE, desc) {
+            Ok((hits, _)) => {
+                for (word, k) in hits {
+                    items.push((word, k, dict.id));
+                }
+            }
+            Err(_) => failed.push(dict.name.clone()),
         }
     }
-    Ok(json!({"items": union_items(items), "has_more": false}))
+    Ok(json!({"items": union_items(items), "has_more": false, "failed": failed}))
 }
 
 /// Merge per-dictionary hits into one alphabetized list. Each item carries its

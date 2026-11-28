@@ -30,6 +30,7 @@ var state = {
     // Sidebar source: the current dictionary, or -1 when Alt+M merges them all.
     listDict: 0,
     union: false,
+    unionFailed: [],
     gen: 0,
     total: 0,
     anchors: [],
@@ -232,6 +233,13 @@ function append_rows(items) {
     state.items = state.items.concat(items);
 }
 
+// Dictionaries the union could not read; shown in the status bar so a silent
+// hole in the merged list is not mistaken for "no hits".
+function note_failed(failed) {
+    state.unionFailed = failed && failed.length ? failed : [];
+    if (state.union) update_status();
+}
+
 function load_at(offset, done) {
     if (state.loading || !rpc) { if (done) done(false); return; }
     state.loading = true;
@@ -246,6 +254,7 @@ function load_at(offset, done) {
         state.loading = false;
         append_rows((result && result.items) || []);
         state.hasMore = !!(result && result.has_more);
+        if (state.union && offset === 0) note_failed(result && result.failed);
         if (done) done(true);
         // Short page and no scrollbar: the scroll event can never fire.
         if (state.hasMore && els.list.scrollHeight <= els.list.clientHeight + 8) {
@@ -517,6 +526,7 @@ function set_union(on) {
     if (on === state.union) return;
     state.union = on;
     state.listDict = on ? -1 : state.dict;
+    state.unionFailed = [];
     try { localStorage.setItem('preview.union', on ? '1' : '0'); } catch (e) { }
     if (on) {
         els.initials.textContent = '';
@@ -831,7 +841,12 @@ function update_status() {
     if (state.dicts.length > 1) {
         text += ' (' + (state.dict + 1) + '/' + state.dicts.length + ')';
     }
-    if (state.union) text += ' · 联合查词';
+    if (state.union) {
+        text += ' · 联合查词';
+        if (state.unionFailed.length) {
+            text += '（' + state.unionFailed.length + ' 部不可用：' + state.unionFailed.join('、') + '）';
+        }
+    }
     if (state.browse) text += ' · 浏览模式';
     els.status.textContent = text;
 }
