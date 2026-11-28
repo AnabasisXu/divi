@@ -151,7 +151,7 @@ data: {"rounds":2,"tool_calls":3,"ttft_ms":1180,"total_ms":2860}
 
 执行流程：
 
-1. 第一次调用带工具，`stream:false`，`reasoning_effort:none`。模型返回文本或 tool_calls。
+1. 第一次调用带工具，`stream:false`，`reasoning_effort:none`，`tool_choice:"required"`。模型必须先调用至少一个工具，不能凭记忆冒充词典内容。
 2. 有 tool_calls 就并行执行，把结果追加为 `role:tool`。
 3. 第二次调用带工具但 `tool_choice:"none"`，`stream:true`，只生成最终回答。
 4. 没有 tool_calls 时，直接把第一次的文本作为一条 delta 发出，省掉第二次调用。
@@ -397,3 +397,29 @@ search_entries {"headword_prefix":"MT","text":"现金","limit":10}
 - 公网首个片段 2641 ms，完整回答 4642 ms，1 次工具调用
 
 同一个问题在旧工具集上失败，因为 `search_words("MT")` 只返回前 10 个词头，`search_words("cash")` 只查词头，无法在 632 个 MT 词条里按正文筛选。
+
+
+## 18. 成语与粗话词典实测
+
+从 cloud 搬到本机的词典：
+
+| 词典 | 词条数 | 大小 |
+|---|---|---|
+| 成语词典 | 85,812 | 12.9 MB |
+| 成语通检 | 5,292 | 43 KB |
+| 索引成语典 | 26,971 | 389 KB |
+| 俚语词典 | 1,187 | 592 KB |
+| machine-translate | 872 | 49 KB |
+
+`tools/dict_ai_eval.py` 跑 12 个真实 AI 用例，覆盖成语释义、出处、对比、英文对应，粗话释义、骂人说法、shit 系列，MT 现金筛选，以及词典未收录的负例。
+
+结果：12 passed，0 failed。
+
+- 首个答案片段 p50 约 2.2 秒，完整回答 p50 约 3.6 秒
+- 每个问题 1 到 5 次工具调用
+- 成语用例都能引用《成语词典》
+- `fuck` 与 `shit` 能引用《俚语词典》，`shit` 返回 10 条引用
+- MT 现金筛选返回 10 条引用
+- “放屁”在粗话词典中确实没有直接词条，模型明确说明未收录，并标注候选为非词典内容
+
+新增 `tool_choice:"required"` 后，“画蛇添足和掩耳盗铃有什么区别”这类比较题也必须先查词典，不再出现无工具却声称引用词典的回答。

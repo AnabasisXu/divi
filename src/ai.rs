@@ -164,7 +164,7 @@ fn chat_with_timeout(
     tools: &Value,
     timeout: Duration,
 ) -> Result<Reply, AiError> {
-    let body = request_body(cfg, messages, tools, "auto", false);
+    let body = request_body(cfg, messages, tools, "required", false);
     let raw = post(cfg, &body, "application/json", timeout)?
         .read_to_string()
         .map_err(classify)?;
@@ -445,7 +445,7 @@ mod tests {
         server.join().unwrap();
         let body: Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
         assert_eq!(body["stream"], false);
-        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["tool_choice"], "required");
         assert_eq!(body["reasoning_effort"], "none");
         assert_eq!(body["tools"][0]["function"]["name"], "list_dictionaries");
         assert_eq!(body["messages"][0]["content"], "hi");

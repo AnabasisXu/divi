@@ -190,7 +190,7 @@ data: {"message":"provider timeout","partial":true}
 | `get_entry` | `dict`, `k_id` | `{dict,name,k_id,word,text,truncated}` |
 | `lookup_word` | `word`, `dict?` | `get_entry` 的结果，或 `{found:false}` |
 
-- 每次对话最多 2 次 provider 调用、6 次工具调用。工具轮非流式，最终回答流式。
+- 每次对话最多 2 次 provider 调用、6 次工具调用。工具轮非流式，最终回答流式。第一次调用要求 `tool_choice:required`，模型必须先查词典，不能凭记忆冒充词典内容。
 - `search_words` 一次查全部词典，精确匹配排在前缀匹配前，同一词头只保留一条，最多 10 条；词头索引用二分查找，不扫全表。
 - `search_entries` 先在词头前缀内取候选，再按正文子串筛选，返回片段、命中总数、扫描数和 `has_more`。适合“MT 里和现金有关的 10 条”这类请求，不用模型自己逐个查。
 - 正文去 HTML、解常见实体、截断到 1200 字，超出时 `truncated` 为 `true`。

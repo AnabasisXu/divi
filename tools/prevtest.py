@@ -1489,7 +1489,7 @@ def _(ctx):
     first = stub.requests[0]
     eq(first["stream"], False, "round 1 stream flag")
     eq(first["body"].get("model"), "stub-model", "provider model")
-    eq(first["body"].get("tool_choice"), "auto", "round 1 tool_choice")
+    eq(first["body"].get("tool_choice"), "required", "round 1 tool_choice")
     tools = first["body"].get("tools")
     check(isinstance(tools, list) and tools, f"tools missing from round 1: {sorted(first['body'])}")
     eq(sorted(t["function"]["name"] for t in tools), AI_TOOLS, "tool schema names")
@@ -1538,7 +1538,7 @@ def _(ctx):
     eq(len(stub.requests), 2, "provider calls")
     first, second = stub.requests
     eq(first["stream"], False, "round 1 stream flag")
-    eq(first["body"].get("tool_choice"), "auto", "round 1 tool_choice")
+    eq(first["body"].get("tool_choice"), "required", "round 1 tool_choice")
     eq(second["stream"], True, "round 2 stream flag")
     eq(second["body"].get("tool_choice"), "none", "round 2 tool_choice")
     msgs = second["body"]["messages"]

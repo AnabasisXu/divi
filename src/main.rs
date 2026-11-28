@@ -1934,7 +1934,7 @@ mod chat_tests {
         assert_eq!(seen.len(), 1, "fast path must not call the provider twice");
         let body: Value = serde_json::from_str(&seen[0]).unwrap();
         assert_eq!(body["stream"], false);
-        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["tool_choice"], "required");
         assert_eq!(body["messages"][0]["role"], "system");
         assert!(body["messages"][0]["content"]
             .as_str()
