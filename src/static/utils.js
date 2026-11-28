@@ -180,6 +180,7 @@ function clear_list() {
     state.items = [];
     state.hasMore = false;
     state.loading = false;
+    state.loadGen = -1;
     state.selected = -1;
     els.list.textContent = '';
 }
@@ -244,10 +245,14 @@ function load_at(offset, done) {
     if (state.loading || !rpc) { if (done) done(false); return; }
     state.loading = true;
     var gen = state.gen;
+    state.loadGen = gen;
     var query = state.query;
     var desc = state.desc;
     rpc_list(function (result, err) {
         if (gen !== state.gen) { // stale reply after a new search/jump
+            // Only release the flag when no newer request owns it, otherwise
+            // this late reply would unlock the list under the new search.
+            if (state.loadGen === gen) state.loading = false;
             if (done) done(false);
             return;
         }
@@ -311,10 +316,6 @@ function search(query) {
     state.query = query;
     state.base = 0;
     clear_list();
-    if (state.union && !query) {
-        union_hint();
-        return;
-    }
     load_at(0);
 }
 
@@ -513,13 +514,6 @@ function dict_name(id) {
     return '';
 }
 
-function union_hint() {
-    var row = document.createElement('div');
-    row.className = 'word-row hint';
-    row.textContent = '输入关键字，联合查询全部词典';
-    els.list.appendChild(row);
-}
-
 function set_union(on) {
     on = !!on;
     if (on && state.dicts.length < 2) return;   // nothing to merge
@@ -530,10 +524,16 @@ function set_union(on) {
     try { localStorage.setItem('preview.union', on ? '1' : '0'); } catch (e) { }
     if (on) {
         els.initials.textContent = '';
-    } else {
-        load_initials();
     }
     update_status();
+    if (on) {
+        search(els.query.value.trim());
+        return;
+    }
+    // Leaving union: the sidebar was showing the merge, so re-read the entry's
+    // dictionary (honouring the query) instead of leaving rows behind that the
+    // status bar no longer describes.
+    load_initials();
     search(els.query.value.trim());
 }
 
@@ -888,6 +888,9 @@ function switch_dict(id, keepEntry) {
         };
     }
     state.dict = id;
+    // The list source must follow, or the sidebar keeps serving the previous
+    // dictionary (a search then fills with words the status bar does not name).
+    if (!state.union) state.listDict = id;
     try { localStorage.setItem('preview.dict', current_dict().name); } catch (e) { }
     render_dict_button();
     update_status();
@@ -1099,6 +1102,7 @@ window.addEventListener('DOMContentLoaded', function () {
     state.browse = localStorage.getItem('preview.browse') === '1';
     state.union = localStorage.getItem('preview.union') === '1';
     state.listDict = state.union ? -1 : state.dict;
+    state.loadGen = -1;
     els.sortBtn.textContent = state.desc ? '↓' : '↑';
     els.sortBtn.title = state.desc ? '当前倒序，点击切正序' : '当前正序，点击切倒序';
 

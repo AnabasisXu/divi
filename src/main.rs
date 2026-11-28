@@ -839,12 +839,10 @@ fn rpc_union(state: &AppState, method: &str, params: &Value) -> Result<Value, St
 }
 
 fn rpc_suggest_union(state: &AppState, params: &Value) -> Result<Value, String> {
+    // An empty query is the browse case: each dictionary's first page, merged.
+    // Taking one page per dictionary keeps this a PAGE_SIZE x dicts sort, not a
+    // merge of every headword.
     let q = param_str(params, 0).trim();
-    if q.is_empty() {
-        // Merging whole dictionaries would be a k-way sort of every headword;
-        // union mode is for lookups, so it starts empty.
-        return Ok(json!({"items": [], "has_more": false}));
-    }
     let desc = param_bool(params, 2);
     let mut items = Vec::new();
     let mut failed = Vec::new();
