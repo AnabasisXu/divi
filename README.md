@@ -118,10 +118,13 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 export PREV_AI_URL=http://127.0.0.1:11434/v1/chat/completions   # OpenAI 兼容的完整地址
 export PREV_AI_MODEL=qwen2.5:7b                                  # 模型名
 export PREV_AI_KEY=sk-...                                        # 可选，Bearer token
+export PREV_AI_REASONING=none                                    # 可选，推理模型需要
 prev dictionary.mdx
 ```
 
 `PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。超时固定 15 秒，候选固定 5 条，不重试、不带多轮上下文。
+
+`PREV_AI_REASONING` 会作为 `reasoning_effort` 发给 provider。DeepSeek 这类推理模型不关思考时会先把 220 个 token 全花在 `reasoning_content` 上，正文为空，接口表现为零候选。用这类模型时设成 `none`。
 
 **隐私**：查询的描述会原样发给配置的 provider。用云端服务等于把查询内容交给对方，README 不替你做这个决定。
 

@@ -179,7 +179,8 @@ data: {"message":"provider timeout","partial":true}
 ```
 PREV_AI_URL    OpenAI 兼容的完整地址，例如 http://127.0.0.1:11434/v1/chat/completions
 PREV_AI_MODEL  模型名，例如 qwen2.5:7b
-PREV_AI_KEY    可选，Bearer token
+PREV_AI_KEY       可选，Bearer token
+PREV_AI_REASONING 可选，作为 reasoning_effort 发送；推理模型设 none
 ```
 
 超时固定 15 秒。候选数固定 5。不加重试，不加多轮对话。
@@ -330,7 +331,7 @@ R 只读检查四类问题：密钥是否可能进入响应或日志；模型输
 ## 10. 风险与未验证
 
 - provider 只保证 OpenAI 兼容的 `chat/completions` 与 SSE。Anthropic 原生接口与 Gemini 原生接口不在范围内。
-- 参考 provider 还没有着落。当前机器没有 Ollama，也没有可确认的 OpenAI 兼容端点。L2 与 L0 需要操作员提供一个端点。已测的是 stub 层与浏览器层，真实 TTFT 未测。
+- 参考 provider 现在用 moxuna/deepseek-v4.1-flash，必须设 `PREV_AI_REASONING=none`。不关思考时 220 个 token 会被 reasoning_content 吃完，正文为零候选。
 - 15 秒总超时对本地小模型可能偏短，首次加载模型会更慢。上线前用目标模型量一次。
 - 二进制增量 1.28 MB，超过初定的 1.2 MB。ureq 加 rustls 单独就占 1.27 MB，换 reqwest 更大，用系统 OpenSSL 会破坏静态 musl 与 Windows 交叉构建。已把门槛调到 1.35 MB。
 - 模型可能返回词典里没有的词。复制路径保证答案仍可用。
