@@ -7,22 +7,24 @@
 //! and the HTTP/WebSocket server.
 
 mod ai;
+mod aitools;
 mod mdict;
 
 use actix_web::http::StatusCode;
 use actix_web::web::Bytes;
 use actix_web::{get, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder};
 use actix_ws::Message;
-use ai::{AiConfig, AiError, AiStats, Candidate};
+use ai::{AiConfig, AiError};
+use aitools::Citation;
 use futures_util::StreamExt;
 use mdict::{load_resources, norm_res, open, Mdx, Resources};
 use serde_json::{json, Value};
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Semaphore};
 
@@ -272,10 +274,7 @@ struct AppState {
     /// the async worker keeps serving other requests.
     dicts: Vec<Arc<Dict>>,
     tx: broadcast::Sender<String>,
-    /// Last 32 AI queries, keyed by the trimmed description. FIFO, not LRU: a
-    /// repeat of any recent query is a hit until 32 newer ones push it out.
-    ai_cache: Mutex<VecDeque<(String, Vec<Candidate>)>>,
-    /// Ceiling on in-flight provider calls. An abandoned request keeps a
+    /// Ceiling on in-flight conversations. An abandoned request keeps a
     /// blocking thread until the provider timeout, so the count is capped
     /// rather than queued.
     ai_slots: Arc<Semaphore>,
@@ -305,7 +304,7 @@ async fn root_redirect() -> impl Responder {
 
 fn routes(cfg: &mut web::ServiceConfig) {
     cfg.service(index_page)
-        .service(ai_find)
+        .service(ai_chat)
         .service(parser)
         .service(item)
         .service(lookup)
@@ -627,80 +626,41 @@ fn dict_from_referer(referer: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
-// ---------------------------------------------------------------- ai lookup
+// ---------------------------------------------------------------- ai chat
 
-const AI_CACHE_ENTRIES: usize = 32;
-/// Provider calls allowed at once. Also the number of blocking threads an
-/// abandoned query can pin until the 15 s timeout.
+/// Provider calls allowed at once, one conversation each. Also the number of
+/// blocking threads an abandoned conversation can pin until the timeout.
 const AI_SLOTS: usize = 8;
-/// Upper bound on the wait for the provider's first message. The provider call
-/// itself gives up after 15 s; this only covers a task that never reports.
+/// Upper bound on the wait for the first provider call. The call itself gives
+/// up after 15 s; this only covers a task that never reports.
 const AI_FIRST_MSG_WAIT: Duration = Duration::from_secs(16);
+/// Frozen request limits: eight turns, two thousand characters each.
+const MAX_CHAT_MESSAGES: usize = 8;
+const MAX_TURN_CHARS: usize = 2000;
 
-/// One candidate plus the dictionary entry it resolved to, if any.
-struct AiHit {
-    word: String,
-    gloss: String,
-    dict: Option<usize>,
-    k_id: Option<u32>,
+/// One client turn. Tool messages are not part of the client protocol.
+struct Turn {
+    role: &'static str,
+    content: String,
 }
 
-/// What the blocking provider task sends to the response stream.
-enum AiMsg {
-    Candidate(AiHit),
-    End {
-        candidates: Vec<Candidate>,
-        stats: Result<AiStats, AiError>,
+struct ChatInput {
+    turns: Vec<Turn>,
+    active: Option<aitools::ActiveRef>,
+}
+
+/// What the blocking chat task sends to the response stream.
+enum ChatMsg {
+    /// The first provider call returned; the handler may open the stream.
+    Ready,
+    Tool(Value),
+    Delta(String),
+    Citation(Citation),
+    Done(Value),
+    Fail {
+        error: AiError,
+        partial: bool,
     },
-}
-
-/// Exact, case-insensitive headword match against the first loaded dictionary.
-///
-/// The index is case-sensitive, so the candidate is tried as-is and in the
-/// three common case shapes. Every attempt is a binary search: a miss costs the
-/// same on a ten-thousand-word and a million-word dictionary, which the
-/// filtered-page fallback could not promise.
-fn resolve_candidate(dicts: &[Arc<Dict>], word: &str) -> (Option<usize>, Option<u32>) {
-    let lower = word.to_lowercase();
-    let title = title_case(&lower);
-    let upper = word.to_uppercase();
-    for dict in dicts {
-        for form in [word, lower.as_str(), title.as_str(), upper.as_str()] {
-            if let Some(k_id) = dict.mdx.find(form) {
-                return (Some(dict.id), Some(k_id));
-            }
-        }
-    }
-    (None, None)
-}
-
-/// First character upper, the rest lower: the headword shape a provider is most
-/// likely to return for a lowercase index entry.
-fn title_case(word: &str) -> String {
-    let mut chars = word.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars.as_str().to_lowercase().chars()).collect(),
-        None => String::new(),
-    }
-}
-
-fn cache_get(state: &AppState, key: &str) -> Option<Vec<Candidate>> {
-    let cache = state.ai_cache.lock().unwrap_or_else(|e| e.into_inner());
-    cache
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.clone())
-}
-
-fn cache_put(state: &AppState, key: String, candidates: Vec<Candidate>) {
-    let mut cache = state.ai_cache.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.iter().any(|(k, _)| *k == key) {
-        return;
-    }
-    if cache.len() >= AI_CACHE_ENTRIES {
-        cache.pop_front();
-    }
-    cache.push_back((key, candidates));
 }
 
 fn sse_event(name: &str, data: Value) -> Bytes {
@@ -727,127 +687,283 @@ fn error_only_response(error: AiError) -> HttpResponse {
     sse_response(futures_util::stream::iter(events))
 }
 
-fn candidate_event(word: String, gloss: String, hit: (Option<usize>, Option<u32>)) -> Bytes {
-    sse_event(
-        "candidate",
-        json!({"word": word, "gloss": gloss, "dict": hit.0, "k_id": hit.1}),
-    )
+/// Validate the frozen request shape. Only user and assistant turns are
+/// accepted; a client cannot smuggle tool results into the context.
+fn parse_chat(body: &Value) -> Result<ChatInput, String> {
+    let messages = body
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or("messages must be an array")?;
+    if messages.is_empty() || messages.len() > MAX_CHAT_MESSAGES {
+        return Err(format!(
+            "messages must contain 1 to {MAX_CHAT_MESSAGES} turns"
+        ));
+    }
+    let mut turns = Vec::with_capacity(messages.len());
+    for (at, message) in messages.iter().enumerate() {
+        let role = message
+            .get("role")
+            .and_then(Value::as_str)
+            .ok_or("every message needs a role")?;
+        let role = match role {
+            "user" => "user",
+            "assistant" => "assistant",
+            _ => return Err("role must be user or assistant".to_string()),
+        };
+        let content = message
+            .get("content")
+            .and_then(Value::as_str)
+            .ok_or("every message needs text content")?;
+        if content.chars().count() > MAX_TURN_CHARS {
+            return Err(format!(
+                "each message is limited to {MAX_TURN_CHARS} characters"
+            ));
+        }
+        if at + 1 == messages.len() && (role != "user" || content.trim().is_empty()) {
+            return Err("the last message must be a non-empty user turn".to_string());
+        }
+        turns.push(Turn {
+            role,
+            content: content.trim().to_string(),
+        });
+    }
+    Ok(ChatInput {
+        turns,
+        active: parse_active(body.get("active")),
+    })
 }
 
-fn render_msg(msg: AiMsg, state: &AppState, description: &str) -> Bytes {
-    match msg {
-        AiMsg::Candidate(hit) => candidate_event(hit.word, hit.gloss, (hit.dict, hit.k_id)),
-        AiMsg::End { candidates, stats } => match stats {
-            Ok(stats) => {
-                let count = candidates.len();
-                cache_put(state, description.to_string(), candidates);
-                sse_event(
-                    "done",
-                    json!({
-                        "count": count,
-                        "cached": false,
-                        "ttft_ms": stats.ttft_ms,
-                        "provider_ms": stats.provider_ms,
-                    }),
-                )
-            }
-            Err(error) => {
-                let partial = !candidates.is_empty();
-                sse_event(
-                    "error",
-                    json!({"message": error.message(), "partial": partial}),
-                )
-            }
-        },
+/// `active` is an id pair only; the body itself always comes from the server.
+fn parse_active(value: Option<&Value>) -> Option<aitools::ActiveRef> {
+    let value = value?;
+    let dict = usize::try_from(value.get("dict")?.as_u64()?).ok()?;
+    let k_id = u32::try_from(value.get("k_id")?.as_u64()?).ok()?;
+    Some(aitools::ActiveRef { dict, k_id })
+}
+
+/// System prompt plus the last eight client turns. Tool results from earlier
+/// rounds are never replayed from the client.
+fn chat_messages(dicts: &[Arc<Dict>], input: &ChatInput) -> Vec<Value> {
+    let mut messages = Vec::with_capacity(input.turns.len() + 1);
+    messages.push(json!({
+        "role": "system",
+        "content": aitools::system_prompt(dicts, input.active.as_ref()),
+    }));
+    let start = input.turns.len().saturating_sub(MAX_CHAT_MESSAGES);
+    for turn in &input.turns[start..] {
+        messages.push(json!({"role": turn.role, "content": turn.content}));
+    }
+    messages
+}
+
+/// Tool call arguments go back to the provider as the string it sent.
+fn tool_arguments(args: &Value) -> String {
+    match args {
+        Value::Null => "{}".to_string(),
+        other => other.to_string(),
     }
 }
 
-/// Blocking provider task: one call, one message per candidate, then the end.
-/// Dropping the receiver only makes `send` fail; the stream still stops itself
-/// at five candidates or at the provider timeout.
-fn run_stream(
-    cfg: AiConfig,
-    description: &str,
-    dicts: Vec<Arc<Dict>>,
-    tx: mpsc::UnboundedSender<AiMsg>,
-) {
-    let mut candidates = Vec::new();
-    let result = ai::stream(&cfg, description, &mut |candidate| {
-        let hit = resolve_candidate(&dicts, &candidate.word);
-        let _ = tx.send(AiMsg::Candidate(AiHit {
-            word: candidate.word.clone(),
-            gloss: candidate.gloss.clone(),
-            dict: hit.0,
-            k_id: hit.1,
-        }));
-        candidates.push(candidate);
-    });
-    let _ = tx.send(AiMsg::End {
-        candidates,
-        stats: result,
-    });
+fn send(tx: &mpsc::UnboundedSender<ChatMsg>, msg: ChatMsg) -> bool {
+    tx.send(msg).is_ok()
 }
 
-/// Cache hit: replay every candidate at once, then `done` with `ttft_ms` 0.
-async fn cached_response(state: &web::Data<AppState>, candidates: Vec<Candidate>) -> HttpResponse {
-    let dicts = state.dicts.clone();
-    let resolved = web::block(move || {
-        candidates
+/// Blocking chat loop: one non-streaming call, at most one round of read-only
+/// tools, then one streaming answer. Two provider calls at most.
+fn run_chat(
+    cfg: AiConfig,
+    dicts: &[Arc<Dict>],
+    input: ChatInput,
+    tx: mpsc::UnboundedSender<ChatMsg>,
+) {
+    let started = std::time::Instant::now();
+    let tools = aitools::schemas();
+    let mut messages = chat_messages(dicts, &input);
+
+    let reply = match ai::chat(&cfg, &messages, &tools) {
+        Ok(reply) => reply,
+        Err(error) => {
+            let _ = send(&tx, ChatMsg::Fail {
+                error,
+                partial: false,
+            });
+            return;
+        }
+    };
+    // Nothing has been written yet: the handler uses this to pick a status code
+    // for an unreachable provider and to start the stream otherwise.
+    if !send(&tx, ChatMsg::Ready) {
+        return;
+    }
+
+    let mut ttft_ms: Option<u64> = None;
+    if reply.tool_calls.is_empty() {
+        // Fast path: the first call already holds the answer.
+        if !reply.content.is_empty() {
+            ttft_ms = Some(started.elapsed().as_millis() as u64);
+            if !send(&tx, ChatMsg::Delta(reply.content)) {
+                return;
+            }
+        }
+        let total_ms = started.elapsed().as_millis() as u64;
+        let _ = send(&tx, ChatMsg::Done(json!({
+            "rounds": 1,
+            "tool_calls": 0,
+            "ttft_ms": ttft_ms.unwrap_or(total_ms),
+            "total_ms": total_ms,
+        })));
+        return;
+    }
+
+    // Tool round. The contract caps execution at six; any extra calls are
+    // dropped from the assistant turn so every call in it has a tool reply.
+    let calls: Vec<&ai::ToolCall> = reply
+        .tool_calls
+        .iter()
+        .take(aitools::MAX_TOOL_CALLS)
+        .collect();
+    let assistant_calls: Vec<Value> = calls
+        .iter()
+        .map(|call| {
+            json!({
+                "id": call.id,
+                "type": "function",
+                "function": {"name": call.name, "arguments": tool_arguments(&call.args)},
+            })
+        })
+        .collect();
+    messages.push(json!({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": assistant_calls,
+    }));
+
+    // Reads are milliseconds each and independent, so run them together but
+    // append the results in call order.
+    let outcomes = std::thread::scope(|scope| {
+        let handles: Vec<_> = calls
+            .iter()
+            .map(|call| scope.spawn(|| aitools::execute(dicts, call)))
+            .collect();
+        handles
             .into_iter()
-            .map(|c| {
-                let hit = resolve_candidate(&dicts, &c.word);
-                (c.word, c.gloss, hit)
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| aitools::Outcome::error("tool failed"))
             })
             .collect::<Vec<_>>()
-    })
-    .await;
-    let Ok(resolved) = resolved else {
-        return HttpResponse::InternalServerError().json(json!({"error": "ai lookup failed"}));
-    };
-    let count = resolved.len();
-    let mut events: Vec<Result<Bytes, actix_web::Error>> = resolved
-        .into_iter()
-        .map(|(word, gloss, hit)| Ok(candidate_event(word, gloss, hit)))
-        .collect();
-    events.push(Ok(sse_event(
-        "done",
-        json!({"count": count, "cached": true, "ttft_ms": 0, "provider_ms": 0}),
-    )));
-    sse_response(futures_util::stream::iter(events))
+    });
+
+    let mut citations: Vec<Citation> = Vec::new();
+    for (call, outcome) in calls.iter().zip(outcomes) {
+        let status = if outcome.ok { "ok" } else { "error" };
+        if !send(&tx, ChatMsg::Tool(json!({
+            "name": call.name,
+            "args": call.args,
+            "status": status,
+            "summary": outcome.summary,
+        }))) {
+            return;
+        }
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": call.id,
+            "content": outcome.result.to_string(),
+        }));
+        if let Some(citation) = outcome.citation {
+            citations.push(citation);
+        }
+    }
+
+    // Second and final provider call: stream, no further tool calls allowed.
+    let mut streamed = false;
+    let result = ai::chat_stream(&cfg, &messages, &tools, &mut |chunk| {
+        if ttft_ms.is_none() {
+            ttft_ms = Some(started.elapsed().as_millis() as u64);
+        }
+        streamed = true;
+        let _ = tx.send(ChatMsg::Delta(chunk.to_string()));
+    });
+
+    // Citations follow the text stream, as in the frozen event order.
+    let mut seen: Vec<(usize, u32)> = Vec::new();
+    for citation in citations {
+        if seen.contains(&(citation.dict, citation.k_id)) {
+            continue;
+        }
+        seen.push((citation.dict, citation.k_id));
+        let _ = tx.send(ChatMsg::Citation(citation));
+    }
+
+    let total_ms = started.elapsed().as_millis() as u64;
+    match result {
+        Ok(_) => {
+            let _ = send(&tx, ChatMsg::Done(json!({
+                "rounds": 2,
+                "tool_calls": calls.len(),
+                "ttft_ms": ttft_ms.unwrap_or(total_ms),
+                "total_ms": total_ms,
+            })));
+        }
+        Err(error) => {
+            let _ = send(&tx, ChatMsg::Fail {
+                error,
+                partial: streamed,
+            });
+        }
+    }
 }
 
-/// Streaming reply: `first` is already in hand, the rest arrive over `rx`. Each
-/// message becomes one chunk, so nothing waits for the whole provider reply.
-fn live_response(
-    state: web::Data<AppState>,
-    description: String,
-    rx: mpsc::UnboundedReceiver<AiMsg>,
-    first: AiMsg,
-) -> HttpResponse {
-    let stream = futures_util::stream::unfold((rx, Some(first)), move |(mut rx, first)| {
-        let state = state.clone();
-        let description = description.clone();
-        async move {
-            let msg = match first {
-                Some(msg) => msg,
-                None => rx.recv().await?,
-            };
-            let bytes = render_msg(msg, &state, &description);
-            Some((Ok::<Bytes, actix_web::Error>(bytes), (rx, None)))
+fn render_chat_msg(msg: ChatMsg) -> Bytes {
+    match msg {
+        ChatMsg::Tool(payload) => sse_event("tool", payload),
+        ChatMsg::Delta(text) => sse_event("delta", json!({"text": text})),
+        ChatMsg::Citation(citation) => sse_event("citation", json!({
+            "dict": citation.dict,
+            "k_id": citation.k_id,
+            "word": citation.word,
+            "name": citation.name,
+        })),
+        ChatMsg::Done(payload) => sse_event("done", payload),
+        ChatMsg::Fail { error, partial } => sse_event(
+            "error",
+            json!({"message": error.message(), "partial": partial}),
+        ),
+        ChatMsg::Ready => sse_event("status", json!({"phase": "thinking"})),
+    }
+}
+
+/// The first provider call already finished, so the stream opens with the phase
+/// notice; the events from the tool round follow it.
+fn chat_response(rx: mpsc::UnboundedReceiver<ChatMsg>) -> HttpResponse {
+    let stream = futures_util::stream::unfold((rx, true), |(mut rx, first)| async move {
+        if first {
+            return Some((
+                Ok::<Bytes, actix_web::Error>(sse_event(
+                    "status",
+                    json!({"phase": "thinking"}),
+                )),
+                (rx, false),
+            ));
         }
+        let msg = rx.recv().await?;
+        Some((Ok::<Bytes, actix_web::Error>(render_chat_msg(msg)), (rx, false)))
     });
     sse_response(stream)
 }
 
-/// Reverse lookup: a Chinese description in, up to five English candidates out,
-/// each forwarded as soon as it parses.
-#[post("/api/ai/find")]
-async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResponse {
-    let q = body.get("q").and_then(Value::as_str).unwrap_or("").trim();
-    let len = q.chars().count();
-    if len == 0 || len > 200 {
-        return HttpResponse::BadRequest().json(json!({"error": "q must be 1 to 200 characters"}));
-    }
+/// Chat with the loaded dictionaries: provider tools read entries, the server
+/// owns the context and citations. An answer without tools costs one call; a
+/// tool round costs two, the second one streamed.
+#[post("/api/ai/chat")]
+async fn ai_chat(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResponse {
+    let input = match parse_chat(&body) {
+        Ok(input) => input,
+        Err(message) => {
+            return HttpResponse::BadRequest().json(json!({"error": message}));
+        }
+    };
     let cfg = match AiConfig::from_env() {
         Some(cfg) => cfg,
         None => {
@@ -855,32 +971,19 @@ async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
                 .json(json!({"error": AiError::NotConfigured.message()}));
         }
     };
-
-    if let Some(candidates) = cache_get(&state, q) {
-        return cached_response(&state, candidates).await;
-    }
-    // A cache hit is cheap and skipped the cap on purpose; a provider call is
-    // not, and an abandoned one holds its thread until the timeout.
+    // One permit per conversation. An abandoned session can pin its blocking
+    // thread for two provider timeouts, so the count is capped, not queued.
     let Ok(permit) = state.ai_slots.clone().try_acquire_owned() else {
         return HttpResponse::TooManyRequests().json(json!({"error": "too many ai requests"}));
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let dicts = state.dicts.clone();
-    let description = q.to_string();
-    let task_cfg = AiConfig {
-        url: cfg.url,
-        model: cfg.model,
-        key: cfg.key,
-        reasoning: cfg.reasoning,
-    };
-    let task_description = description.clone();
-    // `web::block` starts the blocking closure at once; the join handle is not
-    // awaited because the channel carries every result. The permit lives in the
-    // closure, so it is released when the provider call really ends.
+    // `web::block` starts the blocking closure at once. The permit lives in the
+    // closure, so it is released when the conversation really ends.
     let _ = web::block(move || {
         let _permit = permit;
-        run_stream(task_cfg, &task_description, dicts, tx);
+        run_chat(cfg, &dicts, input, tx);
     });
 
     // Nothing has been written yet, so the first message still decides between
@@ -888,17 +991,17 @@ async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
     let first = match actix_web::rt::time::timeout(AI_FIRST_MSG_WAIT, rx.recv()).await {
         Ok(Some(msg)) => msg,
         Ok(None) => {
-            return HttpResponse::InternalServerError().json(json!({"error": "ai task failed"}))
+            return HttpResponse::InternalServerError().json(json!({"error": "ai task failed"}));
         }
         Err(_) => return error_only_response(AiError::Timeout),
     };
     match first {
-        AiMsg::End {
-            stats: Err(error), ..
-        } if error.unreachable() => {
+        ChatMsg::Ready => chat_response(rx),
+        ChatMsg::Fail { error, .. } if error.unreachable() => {
             HttpResponse::BadGateway().json(json!({"error": error.message()}))
         }
-        msg => live_response(state, description, rx, msg),
+        ChatMsg::Fail { error, .. } => error_only_response(error),
+        _ => HttpResponse::InternalServerError().json(json!({"error": "ai task failed"})),
     }
 }
 
@@ -1490,7 +1593,6 @@ async fn main() -> std::io::Result<()> {
     let state = web::Data::new(AppState {
         dicts,
         tx,
-        ai_cache: Mutex::new(VecDeque::new()),
         ai_slots: Arc::new(Semaphore::new(AI_SLOTS)),
     });
     let listening = format!("listening on http://127.0.0.1:{port}{base}/");
@@ -1663,5 +1765,221 @@ mod tests {
         for ext in ["txt", "png", "mdd", ""] {
             assert!(!is_hot_reloadable(Path::new(&format!("a.{ext}"))), "{ext}");
         }
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Raw HTTP stub: one connection per reply, request body recorded. Each
+    /// reply is a `(content-type, body)` pair served in order.
+    fn stub(
+        replies: Vec<(&'static str, Vec<u8>)>,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>, std::thread::JoinHandle<()>) {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let handle = std::thread::spawn(move || {
+            for (mime, body) in replies {
+                let (mut sock, _) = listener.accept().unwrap();
+                let request = read_request(&mut sock);
+                log.lock().unwrap().push(request);
+                write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n"
+                )
+                .unwrap();
+                let _ = sock.write_all(&body);
+                let _ = sock.flush();
+            }
+        });
+        (format!("http://{addr}/v1/chat/completions"), seen, handle)
+    }
+
+    fn read_request(sock: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut seen = Vec::new();
+        let mut byte = [0u8; 1];
+        while let Ok(1) = sock.read(&mut byte) {
+            seen.push(byte[0]);
+            if seen.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+        let length = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        let _ = sock.read_exact(&mut body);
+        String::from_utf8_lossy(&body).into_owned()
+    }
+
+    fn config(url: String) -> AiConfig {
+        AiConfig {
+            url,
+            model: "stub".to_string(),
+            key: None,
+            reasoning: None,
+        }
+    }
+
+    fn input(text: &str) -> ChatInput {
+        ChatInput {
+            turns: vec![Turn {
+                role: "user",
+                content: text.to_string(),
+            }],
+            active: None,
+        }
+    }
+
+    fn drain(rx: &mut mpsc::UnboundedReceiver<ChatMsg>) -> (Vec<&'static str>, Vec<String>, Value) {
+        let mut kinds = Vec::new();
+        let mut deltas = Vec::new();
+        let mut done = Value::Null;
+        while let Ok(msg) = rx.try_recv() {
+            match msg {
+                ChatMsg::Ready => kinds.push("status"),
+                ChatMsg::Tool(payload) => {
+                    assert_eq!(payload["status"], "ok");
+                    kinds.push("tool");
+                }
+                ChatMsg::Delta(text) => {
+                    kinds.push("delta");
+                    deltas.push(text);
+                }
+                ChatMsg::Citation(_) => kinds.push("citation"),
+                ChatMsg::Done(payload) => {
+                    kinds.push("done");
+                    done = payload;
+                }
+                ChatMsg::Fail { .. } => kinds.push("error"),
+            }
+        }
+        (kinds, deltas, done)
+    }
+
+    #[test]
+    fn valid_history_is_accepted() {
+        let body = json!({"messages": [
+            {"role": "user", "content": "Dutch oven 是什么"},
+            {"role": "assistant", "content": "在被窝里放屁后把被子捂紧。"},
+            {"role": "user", "content": "还有别的说法吗"},
+        ]});
+        let input = parse_chat(&body).unwrap();
+        assert_eq!(input.turns.len(), 3);
+        assert_eq!(input.turns[2].role, "user");
+        assert!(input.active.is_none());
+    }
+
+    #[test]
+    fn active_is_an_id_pair_only() {
+        let body = json!({"messages": [{"role": "user", "content": "x"}],
+            "active": {"dict": 0, "k_id": 42, "text": "client supplied"}});
+        let active = parse_chat(&body).unwrap().active.unwrap();
+        assert_eq!(active.dict, 0);
+        assert_eq!(active.k_id, 42);
+    }
+
+    #[test]
+    fn invalid_history_is_rejected() {
+        let too_many: Vec<Value> = (0..9)
+            .map(|_| json!({"role": "user", "content": "x"}))
+            .collect();
+        let cases = vec![
+            json!({}),
+            json!({"messages": []}),
+            json!({"messages": too_many}),
+            json!({"messages": [{"role": "tool", "content": "x"}]}),
+            json!({"messages": [{"role": "system", "content": "x"}]}),
+            json!({"messages": [{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}]}),
+            json!({"messages": [{"role": "user", "content": "   "}]}),
+            json!({"messages": [{"role": "user", "content": "a".repeat(MAX_TURN_CHARS + 1)}]}),
+            json!({"messages": [{"role": "user", "content": 7}]}),
+        ];
+        for case in cases {
+            assert!(parse_chat(&case).is_err(), "{case}");
+        }
+    }
+
+    /// No tool calls: the first reply is the whole answer, one provider call.
+    #[test]
+    fn no_tool_reply_is_one_delta_and_one_call() {
+        let reply = json!({"choices": [{"message": {"content": "词典未收录 petrichor。"}}]});
+        let (url, seen, server) = stub(vec![("application/json", reply.to_string().into_bytes())]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_chat(config(url), &[], input("petrichor 是什么"), tx);
+        server.join().unwrap();
+        let (kinds, deltas, done) = drain(&mut rx);
+        assert_eq!(kinds, vec!["status", "delta", "done"]);
+        assert_eq!(deltas, vec!["词典未收录 petrichor。".to_string()]);
+        assert_eq!(done["rounds"], 1);
+        assert_eq!(done["tool_calls"], 0);
+        assert!(done["total_ms"].as_u64().is_some());
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "fast path must not call the provider twice");
+        let body: Value = serde_json::from_str(&seen[0]).unwrap();
+        assert_eq!(body["stream"], false);
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert!(body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("已加载词典"));
+        assert_eq!(body["tools"].as_array().unwrap().len(), 4);
+    }
+
+    /// One tool round: status, tool, streamed deltas, done, two calls.
+    #[test]
+    fn tool_round_streams_the_final_answer() {
+        let first = json!({"choices": [{"message": {
+            "content": "",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                "name": "list_dictionaries", "arguments": "{}"}}]
+        }}]});
+        let second = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": "你好"}}]})
+        )
+        .into_bytes();
+        let (url, seen, server) = stub(vec![
+            ("application/json", first.to_string().into_bytes()),
+            ("text/event-stream", second.to_vec()),
+        ]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_chat(config(url), &[], input("有哪些词典"), tx);
+        server.join().unwrap();
+        let (kinds, deltas, done) = drain(&mut rx);
+        assert_eq!(kinds, vec!["status", "tool", "delta", "done"]);
+        assert_eq!(deltas, vec!["你好".to_string()]);
+        assert_eq!(done["rounds"], 2);
+        assert_eq!(done["tool_calls"], 1);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let second: Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(second["stream"], true);
+        assert_eq!(second["tool_choice"], "none");
+        let messages = second["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["role"], "tool");
+        assert_eq!(messages.last().unwrap()["tool_call_id"], "call_1");
+        let tool_content = messages.last().unwrap()["content"].as_str().unwrap();
+        let result: Value = serde_json::from_str(tool_content).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["data"]["items"], json!([]));
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .unwrap();
+        assert_eq!(assistant["tool_calls"][0]["function"]["name"], "list_dictionaries");
     }
 }

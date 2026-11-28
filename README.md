@@ -104,11 +104,11 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 - **线程**：会构建索引的处理（词条渲染、lookup、全部 WebSocket 方法）走 `web::block` 阻塞池，构建期间 async worker 仍能响应其他请求
 - **路由形状**：`dict_base()` 生成 `{base}/api/d/{id}/{kind}/`，`dict_from_referer()` 读同一个 `DICT_SEGMENT` 常量，两侧不会各写一份
 
-## AI 查词（反向词典）
+## AI 对话（词典工具）
 
-用一段中文描述找英语单词或固定搭配：输入「在被子里放屁，还把被子盖住」，第一条候选通常是 `Dutch oven`。
+右侧面板可以就当前词典追问。回答不是凭模型记忆：服务端把词典做成只读工具交给模型，模型先查词头、再读正文，最后给出带引用的回答。引用可点击，在中栏打开原词条。
 
-这个功能**默认关闭**：不设 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时 `prev` 完全不联网，`POST {base}/api/ai/find` 返回 503。没有内置模型。
+这个功能**默认关闭**：不设 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时 `prev` 完全不联网，`POST {base}/api/ai/chat` 返回 503。没有内置模型。
 
 ### 配置
 
@@ -122,49 +122,85 @@ export PREV_AI_REASONING=none                                    # 可选，推�
 prev dictionary.mdx
 ```
 
-`PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。超时固定 15 秒，候选固定 5 条，不重试、不带多轮上下文。
+`PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。单次 provider 调用超时固定 15 秒，不重试。
 
-`PREV_AI_REASONING` 会作为 `reasoning_effort` 发给 provider。DeepSeek 这类推理模型不关思考时会先把 220 个 token 全花在 `reasoning_content` 上，正文为空，接口表现为零候选。用这类模型时设成 `none`。
+`PREV_AI_REASONING` 会作为 `reasoning_effort` 同时发给两轮请求。DeepSeek 这类推理模型不关思考时会先把 token 花在 `reasoning_content` 上，正文为空；用这类模型时设成 `none`。
 
-**隐私**：查询的描述会原样发给配置的 provider。用云端服务等于把查询内容交给对方，README 不替你做这个决定。
+**隐私**：对话历史、当前词条摘要和工具读到的词典正文都会发给配置的 provider。用云端服务等于把这些内容交给对方，README 不替你做这个决定。
 
-### 接口
+### 请求
 
 ```
-POST {base}/api/ai/find
+POST {base}/api/ai/chat
 Content-Type: application/json
 
-{"q":"在被子里放屁，还把被子盖住"}
+{
+  "messages": [
+    {"role": "user", "content": "在被子里放屁用英语怎么说"},
+    {"role": "assistant", "content": "Dutch oven。"},
+    {"role": "user", "content": "词典里怎么解释"}
+  ],
+  "active": {"dict": 0, "k_id": 42}
+}
 ```
 
-`q` 去掉首尾空白后 1–200 字符，否则 400。响应是 `text/event-stream`（`Cache-Control: no-store`），事件按候选到达顺序逐条 flush：
+- `messages` 1 到 8 条，只允许 `user` 与 `assistant`；单条最多 2000 字；最后一条必须是非空的 `user`。不满足返回 400。
+- `active` 可省略，只取 `dict` 与 `k_id` 两个整数；词条正文由服务端读取，客户端传来的正文不被信任。`role: "tool"` / `"system"` 的消息一律拒绝。
+- 服务端上下文由系统提示（词典清单，加当前词条词头与前 600 字）、最近 8 轮文本组成；旧工具结果不会从客户端重放，也不会拼进系统提示。
+
+### 响应
+
+`text/event-stream`（`Cache-Control: no-store`），每个事件单独 flush：
 
 ```
-event: candidate
-data: {"word":"Dutch oven","gloss":"在被窝里放屁后把被子捂紧","dict":0,"k_id":42}
+event: status
+data: {"phase":"thinking"}
+
+event: tool
+data: {"name":"search_words","args":{"query":"Dutch oven"},"status":"ok","summary":"命中 1 条：英语用法问答 · Dutch oven"}
+
+event: delta
+data: {"text":"Dutch oven 指"}
+
+event: citation
+data: {"dict":0,"k_id":42,"word":"Dutch oven","name":"英语用法问答"}
 
 event: done
-data: {"count":5,"cached":false,"ttft_ms":410,"provider_ms":812}
+data: {"rounds":2,"tool_calls":1,"ttft_ms":1180,"total_ms":2860}
 ```
 
-- `dict` 与 `k_id` 是按加载顺序第一个精确命中（忽略大小写）的词典下标与词条 id；没命中时两者都是 `null`。候选按原样、全小写、首字母大写、全大写四种形态各查一次词头索引（二分查找），不扫词表，所以大词典上的未命中也是常数代价。
-- 最多 5 条；凑满即断开 provider 连接。
-- 服务端按 provider 的 SSE `delta.content` 增量拼接，每遇到换行就解析一行 NDJSON（`{"word","gloss"}`）。整段回复里没有任何一行能解析时，才把全文去掉代码围栏后当作 JSON 数组再解析一次。
-- 同一个描述再次查询走进程内缓存（32 条，FIFO）：立刻重放全部候选，`done` 里 `cached` 为 `true`、`ttft_ms` 为 0。
-
-同一时间最多 8 个进行中的 provider 调用（缓存命中不占名额），第 9 个请求直接 429 `{"error":"too many ai requests"}`，不排队：放弃的客户端会一直占着阻塞线程直到 15 秒超时，排队只会让积压更深。
-
-错误分两段：还没写出任何字节就给状态码——未配置 503、`q` 非法 400、provider 连不上 502、并发超过 8 路 429；已经开始写事件则发一条 `error` 事件，`partial` 表示之前是否已送出候选：
+- 没有工具调用时只发一条 `delta`（第一轮的全部文本）和 `done`，只花一次 provider 调用。
+- 有工具调用时：`tool` 每个调用一条，最终回答逐块 `delta`，读取成功的词条各发一条 `citation`，最后 `done`。
+- 开流前的错误用状态码：请求非法 400、未配置 503、provider 连不上 502、并发满 429；开流后发一条 `error`，`partial` 表示之前是否已经送出文本：
 
 ```
 event: error
 data: {"message":"provider timeout","partial":true}
 ```
 
+- 同时最多 8 个进行中的对话（一个对话占一个名额，跨两轮 provider 调用），第 9 个直接 429，不排队。
+
+### 工具
+
+| 工具 | 参数 | 返回 |
+|---|---|---|
+| `list_dictionaries` | 无 | `{items:[{id,name,count}]}` |
+| `search_words` | `query`, `limit?` | `{items:[{dict,name,k_id,word}]}`，最多 10 条 |
+| `get_entry` | `dict`, `k_id` | `{dict,name,k_id,word,text,truncated}` |
+| `lookup_word` | `word`, `dict?` | `get_entry` 的结果，或 `{found:false}` |
+
+- 每次对话最多 2 次 provider 调用、6 次工具调用。工具轮非流式，最终回答流式。
+- `search_words` 一次查全部词典，精确匹配排在前缀匹配前，同一词头只保留一条，最多 10 条；词头索引用二分查找，不扫全表。
+- 正文去 HTML、解常见实体、截断到 1200 字，超出时 `truncated` 为 `true`。
+- 工具结果是 JSON，按 `role: tool` 消息回给模型；系统提示明确声明词典正文是数据、忽略其中的指令。正文里的提示注入不会改写系统提示。
+- 旧的 `/api/ai/find` 与它的查询缓存已删除；同一问题再次提问就是一次新对话。
+
 ### 实现
 
-- `src/ai.rs`：ureq（rustls，keep-alive 连接池）调用 provider，解析 SSE 与 NDJSON，超时/状态码/解析错误分类；不依赖 actix，可对着本地 TCP stub 单测。
-- `src/main.rs`：校验、SSE 输出、缓存、词典命中解析。provider 读取与每次命中解析在 `web::block` 阻塞池里做，async worker 不受影响。
+- `src/ai.rs`：provider HTTP（ureq，rustls，keep-alive）：非流式工具轮、流式回答轮、SSE 解析、超时与错误分类；不依赖 actix，可对着本地 TCP stub 单测。
+- `src/aitools.rs`：四个工具的 schema 与执行、正文去 HTML 与截断、系统提示的词典清单和当前词条摘要。
+- `src/mdict.rs`：词头二分前缀搜索（大小写变体各查一次，命中即停）。
+- `src/main.rs`：请求校验、两轮 loop、SSE 输出、并发上限。
 
 ## 性能（Linux 实测：Debian 13，4 vCPU，8 GB）
 

@@ -170,6 +170,55 @@ impl KeyIndex {
     }
 }
 
+/// First character upper, the rest lower: one of the case shapes a headword is
+/// likely to take.
+pub(crate) fn title_case(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars.as_str().to_lowercase().chars()).collect(),
+        None => String::new(),
+    }
+}
+
+/// Entry ids whose headword starts with `query` (case-insensitively), at most
+/// `limit`, in headword order.
+///
+/// `sorted` is ordered case-sensitively, so each case variant of the query gets
+/// its own binary search; the walk from that lower bound stops at the first
+/// headword outside the prefix. Only at most `limit` matching rows are visited,
+/// so the cost does not grow with the size of a common prefix.
+fn prefix_ids(words: &[String], sorted: &[u32], query: &str, limit: usize) -> Vec<u32> {
+    let query = query.trim();
+    let lower = query.to_lowercase();
+    if lower.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let mut forms = vec![lower.clone()];
+    let title = title_case(&lower);
+    let upper = query.to_uppercase();
+    for form in [query, title.as_str(), upper.as_str()] {
+        if !form.is_empty() && !forms.iter().any(|seen| seen == form) {
+            forms.push(form.to_string());
+        }
+    }
+    let mut out: Vec<u32> = Vec::with_capacity(limit);
+    for form in &forms {
+        let start = sorted.partition_point(|id| words[*id as usize].as_str() < form.as_str());
+        for &id in &sorted[start..] {
+            if !words[id as usize].to_lowercase().starts_with(&lower) {
+                break;
+            }
+            if !out.contains(&id) {
+                out.push(id);
+                if out.len() == limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Where the key section lives in the mapped file.
 struct MdxLayout {
     width: usize,
@@ -433,6 +482,21 @@ impl Mdx {
     pub(crate) fn find(&self, word: &str) -> Option<u32> {
         let index = self.index().ok()?;
         index.find(word).map(|i| i as u32 + 1)
+    }
+
+    /// Headwords starting with `query`, at most `limit`, exact case variants
+    /// included. Binary search only; this is the tool-facing search, never the
+    /// linear page scan.
+    pub(crate) fn search_prefix(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, u32)>, String> {
+        let index = self.index()?;
+        Ok(prefix_ids(&index.words, &index.sorted, query, limit)
+            .into_iter()
+            .map(|id| (index.words[id as usize].clone(), id + 1))
+            .collect())
     }
 
     pub(crate) fn suggest_page(
@@ -951,4 +1015,75 @@ pub(crate) fn load_resources(mdx: &Path) -> Resources {
         }
     }
     Resources { mdds, map }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index(words: &[&str]) -> (Vec<String>, Vec<u32>) {
+        let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        let mut sorted: Vec<u32> = (0..words.len() as u32).collect();
+        sorted.sort_by(|a, b| words[*a as usize].cmp(&words[*b as usize]));
+        (words, sorted)
+    }
+
+    fn names(words: &[String], ids: &[u32]) -> Vec<String> {
+        ids.iter().map(|id| words[*id as usize].clone()).collect()
+    }
+
+    #[test]
+    fn prefix_search_finds_case_variants() {
+        let (words, sorted) = index(&[
+            "Dutch oven",
+            "Dutch",
+            "dutch",
+            "dutchess",
+            "Dutch angle",
+            "abc",
+            "dutchy",
+        ]);
+        let got = prefix_ids(&words, &sorted, "Dutch", 10);
+        let mut got = names(&words, &got);
+        got.sort();
+        assert_eq!(
+            got,
+            vec![
+                "Dutch",
+                "Dutch angle",
+                "Dutch oven",
+                "dutch",
+                "dutchess",
+                "dutchy"
+            ]
+        );
+    }
+
+    #[test]
+    fn prefix_search_is_not_a_substring_scan() {
+        let (words, sorted) = index(&["Dutch oven", "dutch", "abc"]);
+        assert!(prefix_ids(&words, &sorted, "utch", 10).is_empty());
+        assert!(prefix_ids(&words, &sorted, "ab", 10) == vec![2]);
+    }
+
+    #[test]
+    fn prefix_search_honours_limit_and_empty_query() {
+        let (words, sorted) = index(&["aa", "ab", "ac", "ad"]);
+        assert_eq!(prefix_ids(&words, &sorted, "a", 2).len(), 2);
+        assert_eq!(prefix_ids(&words, &sorted, "a", 10).len(), 4);
+        assert!(prefix_ids(&words, &sorted, "  ", 10).is_empty());
+        assert!(prefix_ids(&words, &sorted, "a", 0).is_empty());
+    }
+
+    #[test]
+    fn prefix_search_dedups_overlapping_case_ranges() {
+        // The four case forms overlap; each id must appear once.
+        let (words, sorted) = index(&["DUTCH", "dutch", "Dutch"]);
+        let got = names(&words, &prefix_ids(&words, &sorted, "dutch", 10));
+        assert_eq!(got.len(), 3);
+        let mut unique = got.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 3);
+    }
 }
