@@ -579,6 +579,8 @@ function set_order(desc) {
 // list; nothing here reads or writes state.query. The server is stateless, so
 // the client owns history: at most AI_HISTORY messages are sent and kept.
 var AI_HISTORY = 8;
+var AI_STORE = 'preview.aiHistory';
+var aiSaveTimer = null;
 var AI_WIDTH_DEFAULT = 380;
 var AI_WIDTH_MIN = 320;
 var AI_WIDTH_MAX = 560;
@@ -632,6 +634,7 @@ function ai_stop() {
     ai_abort();
     ai_set_status('stopped');
     if (aiRefs) ai_note(aiRefs.msg, '已停止', '');
+    ai_save();
     ai_scroll(false);
 }
 
@@ -739,6 +742,7 @@ function ai_append_tool(payload) {
     if (m && m.role === 'assistant') {
         m.tools.push({ name: payload.name || '', status: payload.status || 'ok', text: text });
     }
+    ai_save();
     ai_scroll(false);
 }
 
@@ -764,19 +768,8 @@ function ai_append_citation(payload) {
         m.citations.push(c);
     }
     if (!ai_cite_seen(state.ai.citations, c)) state.ai.citations.push(c);
-    var chip = document.createElement('button');
-    chip.type = 'button';
-    chip.className = 'ai-cite';
-    chip.dataset.dict = c.dict;
-    chip.dataset.kId = c.k_id;
-    chip.dataset.word = c.word;
-    chip.textContent = c.word || ('#' + c.k_id);
-    chip.title = (c.name ? c.name + ' · ' : '') + chip.textContent;
-    chip.addEventListener('click', function () {
-        pick(c.k_id, c.dict);   // opens the entry in the middle pane
-        els.aiInput.focus();
-    });
-    aiRefs.citesEl.appendChild(chip);
+    aiRefs.citesEl.appendChild(ai_cite_chip(c));
+    ai_save();
     ai_scroll(false);
 }
 
@@ -814,9 +807,126 @@ function ai_reset() {
     aiRefs = null;
     els.aiLog.textContent = '';
     els.aiInput.value = '';
+    try { localStorage.removeItem(AI_STORE); } catch (e) { }
     ai_autosize();
     ai_set_status('idle');
     ai_render_empty();
+}
+
+function ai_new_chat() {
+    ai_reset();
+    ai_open(true);
+}
+
+// Saved history is a plain subset of the message objects: role, text, tool
+// rows and citations. DOM nodes and the in-flight AbortController never go in.
+function ai_clean_messages() {
+    return state.ai.messages.slice(-AI_HISTORY).map(function (m) {
+        if (m.role === 'user') return { role: 'user', text: m.text || '' };
+        return {
+            role: 'assistant',
+            text: m.text || '',
+            tools: (m.tools || []).map(function (t) {
+                return { name: t.name || '', status: t.status || 'ok', text: t.text || '' };
+            }),
+            citations: (m.citations || []).map(function (c) {
+                return { dict: c.dict, k_id: c.k_id, word: c.word || '', name: c.name || '' };
+            })
+        };
+    });
+}
+
+function ai_save_now() {
+    clearTimeout(aiSaveTimer);
+    var messages = ai_clean_messages();
+    try {
+        if (!messages.length) localStorage.removeItem(AI_STORE);
+        else localStorage.setItem(AI_STORE, JSON.stringify(messages));
+    } catch (e) { }
+}
+
+// Streaming writes one delta at a time; coalesce localStorage writes.
+function ai_save() {
+    clearTimeout(aiSaveTimer);
+    aiSaveTimer = setTimeout(ai_save_now, 300);
+}
+
+function ai_cite_chip(c) {
+    var chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'ai-cite';
+    chip.dataset.dict = c.dict;
+    chip.dataset.kId = c.k_id;
+    chip.dataset.word = c.word || '';
+    chip.textContent = c.word || ('#' + c.k_id);
+    chip.title = (c.name ? c.name + ' · ' : '') + chip.textContent;
+    chip.addEventListener('click', function () {
+        pick(c.k_id, c.dict);   // opens the entry in the middle pane
+        els.aiInput.focus();
+    });
+    return chip;
+}
+
+function ai_restore_message(m) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) return;
+    ai_remove_empty();
+    var el = document.createElement('div');
+    el.className = 'ai-msg ' + m.role;
+    if (m.role === 'user') {
+        el.textContent = typeof m.text === 'string' ? m.text : '';
+        els.aiLog.appendChild(el);
+        return;
+    }
+    var tools = document.createElement('div');
+    tools.className = 'ai-tools';
+    var text = document.createElement('div');
+    text.className = 'ai-text';
+    text.textContent = typeof m.text === 'string' ? m.text : '';
+    var cites = document.createElement('div');
+    cites.className = 'ai-cites';
+    (m.tools || []).forEach(function (t) {
+        if (!t || typeof t.text !== 'string') return;
+        var row = document.createElement('div');
+        row.className = t.status === 'error' ? 'ai-tool err' : 'ai-tool';
+        row.dataset.name = t.name || '';
+        row.dataset.status = t.status || 'ok';
+        row.textContent = t.text;
+        row.title = t.text;
+        tools.appendChild(row);
+    });
+    (m.citations || []).forEach(function (c) {
+        if (!c || typeof c.dict !== 'number' || typeof c.k_id !== 'number') return;
+        var copy = { dict: c.dict, k_id: c.k_id, word: c.word || '', name: c.name || '' };
+        cites.appendChild(ai_cite_chip(copy));
+        if (!ai_cite_seen(state.ai.citations, copy)) state.ai.citations.push(copy);
+    });
+    el.appendChild(tools);
+    el.appendChild(text);
+    el.appendChild(cites);
+    els.aiLog.appendChild(el);
+}
+
+function ai_restore() {
+    ai_abort();
+    state.ai.messages = [];
+    state.ai.citations = [];
+    aiRefs = null;
+    els.aiLog.textContent = '';
+    var saved = [];
+    try {
+        var raw = localStorage.getItem(AI_STORE);
+        if (raw) saved = JSON.parse(raw);
+    } catch (e) { saved = []; }
+    if (!Array.isArray(saved)) saved = [];
+    saved.slice(-AI_HISTORY).forEach(function (m) {
+        ai_restore_message(m);
+        if (m && (m.role === 'user' || m.role === 'assistant')) {
+            state.ai.messages.push(m);
+        }
+    });
+    if (!state.ai.messages.length) ai_render_empty();
+    ai_set_status('idle');
+    ai_scroll(true);
 }
 
 function ai_autosize() {
@@ -873,6 +983,7 @@ function ai_block(block, seq) {
         var m = state.ai.messages[state.ai.messages.length - 1];
         if (m && m.role === 'assistant') m.text += payload.text;
         if (state.ai.status !== 'streaming') ai_set_status('streaming');
+        ai_save();
         ai_scroll(false);
         return;
     }
@@ -897,6 +1008,7 @@ function ai_finish(seq) {
     if (aiRefs && !aiRefs.textNode.data && !aiRefs.toolsEl.children.length) {
         ai_note(aiRefs.msg, '没有返回内容', '');
     }
+    ai_save();
     ai_scroll(false);
 }
 
@@ -905,6 +1017,7 @@ function ai_fail(seq, message) {
     state.ai.ctrl = null;
     ai_set_status('error');
     if (aiRefs) ai_note(aiRefs.msg, message, 'err');
+    ai_save();
     ai_scroll(false);
 }
 
@@ -983,6 +1096,7 @@ function ai_send() {
         state.ai.messages = state.ai.messages.slice(-AI_HISTORY);
     }
     ai_append_message(reply);
+    ai_save();
     ai_set_status('thinking');
 
     fetch(mount('/api/ai/chat'), {
@@ -1045,10 +1159,7 @@ function bind_ai_panel() {
     els.aiBtn.addEventListener('click', ai_toggle);
     els.aiClose.addEventListener('click', ai_close);
     els.aiScrim.addEventListener('click', ai_close);
-    els.aiNew.addEventListener('click', function () {
-        ai_reset();
-        els.aiInput.focus();
-    });
+    els.aiNew.addEventListener('click', ai_new_chat);
     els.aiSend.addEventListener('click', ai_send);
     els.aiStop.addEventListener('click', ai_stop);
     els.aiInput.addEventListener('input', ai_autosize);
@@ -1279,6 +1390,9 @@ function bind_events() {
         } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'm' || e.key === 'M')) {
             e.preventDefault();
             toggle_union();
+        } else if (e.altKey && e.shiftKey && !e.ctrlKey && (e.key === 'a' || e.key === 'A')) {
+            e.preventDefault();
+            ai_new_chat();   // start a fresh conversation
         } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'a' || e.key === 'A')) {
             e.preventDefault();
             ai_open(true);   // open the panel and put the caret in the textarea
@@ -1654,8 +1768,9 @@ window.addEventListener('DOMContentLoaded', function () {
     load_status();
     // The chat panel is a permanent third column: open from the start, but do
     // not steal the initial focus from the search box.
-    ai_reset();
+    ai_restore();
     ai_open(false);
+    window.addEventListener('beforeunload', ai_save_now);
     // GoldenDict-style: the whole headword list is browsable before typing.
     search('');
     // Surfingkeys (and similar tools) blur editable elements that were not

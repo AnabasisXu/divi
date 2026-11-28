@@ -1948,6 +1948,54 @@ def run_chat_ui(ctx, args):
 
                 step("no_left_ai_mode", no_left_ai_mode)
 
+                def history_saved():
+                    page.wait_for_timeout(500)
+                    raw = page.evaluate("() => localStorage.getItem('preview.aiHistory')")
+                    check(raw, "conversation history was not saved")
+                    saved = json.loads(raw)
+                    check(len(saved) >= 2, f"saved messages {len(saved)}")
+                    check(any(m.get("role") == "user" for m in saved), "saved history has no user turn")
+                    check(any(m.get("role") == "assistant" for m in saved), "saved history has no assistant turn")
+
+                step("history_saved", history_saved)
+
+                def reload_restores():
+                    page.reload(wait_until="load")
+                    page.wait_for_selector(".ai-msg", timeout=8000)
+                    users = page.locator(".ai-msg.user").count()
+                    assistants = page.locator(".ai-msg.assistant").count()
+                    check(users >= 1 and assistants >= 1, f"restored {users} user / {assistants} assistant")
+                    check(len(last_text(page)) > 0, "restored assistant text is empty")
+                    check(page.locator(".ai-cite").count() > 0, "restored citations missing")
+
+                step("reload_restores", reload_restores)
+
+                def new_chat_shortcut():
+                    page.keyboard.press("Alt+Shift+A")
+                    page.wait_for_function(
+                        "() => document.activeElement && document.activeElement.id === 'ai-input'", timeout=3000
+                    )
+                    eq(page.locator(".ai-msg").count(), 0, "Alt+Shift+A did not clear the transcript")
+                    eq(page.evaluate("() => localStorage.getItem('preview.aiHistory')"), None, "history key survived")
+                    check(page.locator("#ai-empty").count() == 1, "empty state not restored")
+
+                step("new_chat_shortcut", new_chat_shortcut)
+
+                def new_chat_button():
+                    stub.deltas = ["按钮清空测试"]
+                    stub.gap = 0.02
+                    page.fill("#ai-input", "按钮清空测试")
+                    page.keyboard.press("Enter")
+                    page.wait_for_selector(".ai-msg.assistant", timeout=8000)
+                    page.wait_for_timeout(500)
+                    check(page.locator(".ai-msg").count() >= 2, "message missing before new-chat click")
+                    page.click("#ai-new")
+                    page.wait_for_timeout(200)
+                    eq(page.locator(".ai-msg").count(), 0, "#ai-new did not clear the transcript")
+                    eq(page.evaluate("() => localStorage.getItem('preview.aiHistory')"), None, "history key survived #ai-new")
+
+                step("new_chat_button", new_chat_button)
+
                 if page_errors:
                     step_result("page_errors", 0, "fail", "; ".join(page_errors))
                 else:

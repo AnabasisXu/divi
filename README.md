@@ -73,6 +73,8 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 | Alt+R | 切换正序/倒序（同搜索框右侧按钮），选择会记住 |
 | Alt+V | 浏览模式开关：开启后 ↑/↓、PgUp/PgDn、Home/End 移到哪条就打开哪条，不必再按 Enter；状态栏显示“浏览模式”，开关会记住 |
 | Alt+M | 联合查词开关：左栏把全部词典的命中合并在一个列表里（行尾标出词典名）；点选后按该行所属词典打开，左栏保持合并；再按退出，开关会记住。联合模式下 `Home/End` 与跳转条不生效（合并列表没有全局首尾） |
+| Alt+A | 打开右侧 AI 对话面板并把焦点放进输入框 |
+| Alt+Shift+A | 新建对话：清空当前消息和引用，保留面板并聚焦输入框 |
 | 搜索框右侧按钮 | `↑` 正序 / `↓` 倒序（词典文件原序的正向或反向），刷新后保持 |
 | 搜索框下方跳转条 | 均匀覆盖全部词头：第一个按钮对应第 1 条、最后一个对应最后一条，中间等距；按钮数量随左栏宽度自适应，不横向滚动 |
 | 左栏分隔条 | 拖动调整宽度（存 localStorage），双击复位 260 px |
@@ -125,6 +127,47 @@ prev dictionary.mdx
 `PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。单次 provider 调用超时固定 15 秒，不重试。
 
 `PREV_AI_REASONING` 会作为 `reasoning_effort` 同时发给两轮请求。DeepSeek 这类推理模型不关思考时会先把 token 花在 `reasoning_content` 上，正文为空；用这类模型时设成 `none`。
+
+模型端点必须同时支持 `tools`（函数调用）和 SSE 流式输出。第一次调用带 `tool_choice:"required"`，模型必须先查词典；端点拒绝该参数时会返回 400，这类端点不能直接用于 AI 对话。
+
+本地 Ollama：
+
+```sh
+export PREV_AI_URL=http://127.0.0.1:11434/v1/chat/completions
+export PREV_AI_MODEL=qwen2.5:7b
+export PREV_AI_REASONING=none
+```
+
+OpenAI 兼容云服务：
+
+```sh
+export PREV_AI_URL=https://your-provider.example/v1/chat/completions
+export PREV_AI_MODEL=your-model
+export PREV_AI_KEY=sk-...
+export PREV_AI_REASONING=none
+```
+
+DeepSeek 这类推理模型：
+
+```sh
+export PREV_AI_URL=https://your-provider.example/v1/chat/completions
+export PREV_AI_MODEL=deepseek-v4.1-flash
+export PREV_AI_KEY=sk-...
+export PREV_AI_REASONING=none   # 不关思考会只输出 reasoning_content，正文为空
+```
+
+对话记录保存在浏览器 `localStorage` 的 `preview.aiHistory`，最多保留最近 8 条消息，刷新后恢复。右侧面板的“新对话”按钮、或 `Alt+Shift+A`，会清空记录和引用。
+
+公开部署时建议在反向代理加鉴权。Caddy 示例（密码用 `caddy hash-password --plaintext '<password>'` 生成）：
+
+```
+handle /divi-work/* {
+    basic_auth {
+        <user> <bcrypt-hash>
+    }
+    reverse_proxy 127.0.0.1:8972
+}
+```
 
 **隐私**：对话历史、当前词条摘要和工具读到的词典正文都会发给配置的 provider。用云端服务等于把这些内容交给对方，README 不替你做这个决定。
 
