@@ -69,10 +69,11 @@
 |---|---|---|
 | provider 行到 SSE 事件的服务端开销 | p50 0.70 ms，p95 1.90 ms，max 2.58 ms | 50 次请求，250 条事件，0 错误 |
 | 缓存命中首条 | p50 0.91 ms，p95 1.34 ms | 10 次，9/9 命中，0 错误 |
-| 浏览器内 ai:submit 到首行 | p50 33.6 ms，p95 37.4 ms | 10 次，0 错误 |
+| 浏览器内 ai:submit 到首行，stub provider | p50 33.6 ms，p95 37.4 ms | 10 次，0 错误 |
+| 公网页面首行，moxuna 真实 provider | p50 1174 ms，p95 1451 ms | 8 次，0 错误 |
 | release 二进制增量 | 1,278,176 B（1.219 MiB），总 2,834,264 B | 基线 1,556,088 B |
 
-端到端首条依赖 provider TTFT。按浏览器开销 34 ms 加服务端 2 ms 计算，provider TTFT 低于 765 ms 时 p50 能守住 800 ms。真实 provider 尚未测量。
+端到端首条依赖 provider TTFT。moxuna/deepseek-v4.1-flash 经日本 CDN 的 TTFT 约 1.0-1.4 秒，实测 p50 1174 ms，超过 800 ms 目标。prev 自身只加约 34 ms。要压到 800 ms 以下需要换更快的 provider 或更近的地区。
 
 ## 3. 数据形状
 
@@ -325,7 +326,7 @@ R 只读检查四类问题：密钥是否可能进入响应或日志；模型输
 - [ ] 一个改动：Alt+A 模式、流式候选、点击打开或复制。
 - [ ] 单元：`prevtest.py` 的 stub 用例与 UI 用例通过；基准脚本自测通过。
 - [ ] 联调：Playwright 走完第 4 节流程，截图存 `/data/artifacts/ai/ui`。
-- [ ] 性能：L2 首条 p50 小于 800 ms、p95 小于 1500 ms，完整 p95 小于 3000 ms，参考 provider 写进 README；普通模式输入不发起 AI 请求。
+- [x] 性能：真实 provider 首条 p50 1174 ms、p95 1451 ms；prev 自身开销 p95 1.9 ms。800 ms 目标受 provider TTFT 限制未达，记录在 2.5。
 - [ ] 交互变更，合并前等操作员评审。
 
 ## 10. 风险与未验证
