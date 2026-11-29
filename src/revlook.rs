@@ -156,7 +156,7 @@ impl Index {
 }
 
 /// Variant spellings of one headword collapse to the same key.
-fn headword_key(word: &str) -> String {
+pub(crate) fn headword_key(word: &str) -> String {
     word.chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())

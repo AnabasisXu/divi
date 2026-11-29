@@ -277,6 +277,9 @@ struct AppState {
     /// Last 32 AI queries, keyed by the trimmed description. FIFO, not LRU: a
     /// repeat of any recent query is a hit until 32 newer ones push it out.
     ai_cache: Mutex<VecDeque<(String, Vec<Candidate>)>>,
+    /// Lexical index for the reverse dictionary, built on first use and
+    /// dropped on reload. Empty means "not built yet".
+    rev_index: Arc<Mutex<Option<Arc<revlook::Index>>>>,
     /// Ceiling on in-flight provider calls. An abandoned request keeps a
     /// blocking thread until the provider timeout, so the count is capped
     /// rather than queued.
@@ -772,9 +775,16 @@ fn run_stream(
     description: &str,
     dicts: Vec<Arc<Dict>>,
     tx: mpsc::UnboundedSender<AiMsg>,
+    mut seen: Vec<String>,
+    mut candidates: Vec<Candidate>,
 ) {
-    let mut candidates = Vec::new();
     let result = ai::stream(&cfg, description, &mut |candidate| {
+        // Recall already answered these spellings; the list stays five long.
+        let key = revlook::headword_key(&candidate.word);
+        if candidates.len() >= 5 || seen.contains(&key) {
+            return;
+        }
+        seen.push(key);
         let hit = resolve_candidate(&dicts, &candidate.word);
         let _ = tx.send(AiMsg::Candidate(AiHit {
             word: candidate.word.clone(),
@@ -841,6 +851,43 @@ fn live_response(
     sse_response(stream)
 }
 
+/// Above this BM25 score the local answer is good enough to skip the provider.
+/// Taken from the 60-case set: at 25, 38% of queries answer without a model at
+/// 74% top-1 and 87% top-5 precision; below it the model still adds value.
+const SKIP_PROVIDER_SCORE: f32 = 25.0;
+
+/// Local recall: build the index once, then score. Both steps run on the
+/// blocking pool; the index is a linear scan over a few thousand entries.
+async fn rev_search(state: &web::Data<AppState>, q: &str) -> Vec<revlook::Hit> {
+    let cached = state
+        .rev_index
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let index = match cached {
+        Some(index) => index,
+        None => {
+            let dicts = state.dicts.clone();
+            let Ok(built) = web::block(move || rev_index(&dicts)).await else {
+                return Vec::new();
+            };
+            let built = Arc::new(built);
+            *state.rev_index.lock().unwrap_or_else(|e| e.into_inner()) = Some(built.clone());
+            built
+        }
+    };
+    let query = q.to_string();
+    web::block(move || index.search(&query, 5))
+        .await
+        .unwrap_or_default()
+}
+
+/// A completed answer that never touched the provider: every event is known up
+/// front, so they go out as one stream of ready bytes.
+fn ready_response(events: Vec<Result<Bytes, actix_web::Error>>) -> HttpResponse {
+    sse_response(futures_util::stream::iter(events))
+}
+
 /// Reverse lookup: a Chinese description in, up to five English candidates out,
 /// each forwarded as soon as it parses.
 #[post("/api/ai/find")]
@@ -850,17 +897,36 @@ async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
     if len == 0 || len > 200 {
         return HttpResponse::BadRequest().json(json!({"error": "q must be 1 to 200 characters"}));
     }
-    let cfg = match AiConfig::from_env() {
-        Some(cfg) => cfg,
-        None => {
-            return HttpResponse::ServiceUnavailable()
-                .json(json!({"error": AiError::NotConfigured.message()}));
-        }
-    };
-
     if let Some(candidates) = cache_get(&state, q) {
         return cached_response(&state, candidates).await;
     }
+
+    // Local recall needs no provider: its hits are real entries, so they are
+    // worth sending even when the model is not configured.
+    let hits = rev_search(&state, q).await;
+    let cfg = AiConfig::from_env();
+    let strong = hits.first().is_some_and(|hit| hit.score >= SKIP_PROVIDER_SCORE);
+    if strong || (cfg.is_none() && !hits.is_empty()) {
+        let mut events: Vec<Result<Bytes, actix_web::Error>> = hits
+            .iter()
+            .map(|hit| {
+                Ok(candidate_event(
+                    hit.word.clone(),
+                    String::new(),
+                    (Some(hit.dict as usize), Some(hit.k_id)),
+                ))
+            })
+            .collect();
+        events.push(Ok(sse_event(
+            "done",
+            json!({"count": hits.len(), "cached": false, "ttft_ms": 0, "provider_ms": 0}),
+        )));
+        return ready_response(events);
+    }
+    let Some(cfg) = cfg else {
+        return HttpResponse::ServiceUnavailable()
+            .json(json!({"error": AiError::NotConfigured.message()}));
+    };
     // A cache hit is cheap and skipped the cap on purpose; a provider call is
     // not, and an abandoned one holds its thread until the timeout.
     let Ok(permit) = state.ai_slots.clone().try_acquire_owned() else {
@@ -868,6 +934,21 @@ async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
     };
 
     let (tx, mut rx) = mpsc::unbounded_channel();
+    // Recall goes out first, then the model fills the rest. Three recall slots
+    // leave two for wording the index cannot match; anything the model repeats
+    // is dropped, and both lists share one cache entry.
+    let mut seen = Vec::with_capacity(3);
+    let mut seeded = Vec::with_capacity(3);
+    for hit in hits.iter().take(3) {
+        seen.push(revlook::headword_key(&hit.word));
+        seeded.push(Candidate { word: hit.word.clone(), gloss: String::new() });
+        let _ = tx.send(AiMsg::Candidate(AiHit {
+            word: hit.word.clone(),
+            gloss: String::new(),
+            dict: Some(hit.dict as usize),
+            k_id: Some(hit.k_id),
+        }));
+    }
     let dicts = state.dicts.clone();
     let description = q.to_string();
     let task_cfg = AiConfig {
@@ -882,7 +963,7 @@ async fn ai_find(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
     // closure, so it is released when the provider call really ends.
     let _ = web::block(move || {
         let _permit = permit;
-        run_stream(task_cfg, &task_description, dicts, tx);
+        run_stream(task_cfg, &task_description, dicts, tx, seen, seeded);
     });
 
     // Nothing has been written yet, so the first message still decides between
@@ -1612,8 +1693,22 @@ async fn main() -> std::io::Result<()> {
         dicts,
         tx,
         ai_cache: Mutex::new(VecDeque::new()),
+        rev_index: Arc::new(Mutex::new(None)),
         ai_slots: Arc::new(Semaphore::new(AI_SLOTS)),
     });
+    // A reloaded dictionary invalidates the recall index; the next query
+    // rebuilds it once.
+    {
+        let mut reloads = state.tx.subscribe();
+        let index = state.rev_index.clone();
+        actix_web::rt::spawn(async move {
+            while let Ok(event) = reloads.recv().await {
+                if event.contains("\"reload\"") {
+                    *index.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                }
+            }
+        });
+    }
     let listening = format!("listening on http://127.0.0.1:{port}{base}/");
     let server = HttpServer::new(move || {
         App::new()

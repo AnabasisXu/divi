@@ -1431,6 +1431,32 @@ def _(ctx):
         stream.close()
 
 
+@test("ai", "local_recall_without_provider")
+def _(ctx):
+    path = ctx.corpus / "dicts" / "profanity"
+    mdx = sorted(path.rglob("*.mdx")) if path.exists() else []
+    if not mdx:
+        return "large corpus missing (prevtest.py corpus --large)"
+    srv = ctx.server([mdx[0]])
+    stream = ai_find(srv, "明天要是交不出报告我就死定了，可惜我帮不上你")
+    try:
+        ai_expect_status(stream, 200)
+        events = list(stream.events())
+    finally:
+        stream.close()
+    cands = [e for e in events if e.event == "candidate"]
+    check(cands, f"recall produced no candidates: {[e.event for e in events]}")
+    eq(events[-1].event, "done", f"last event {events[-1].event}")
+    done = json.loads(events[-1].data)
+    eq(done["provider_ms"], 0, "recall alone must not call the provider")
+    payloads = [json.loads(e.data) for e in cands]
+    eq(payloads[0]["word"], "ones ass is grass", "top recall hit")
+    check(
+        all(p["dict"] == 0 and p["k_id"] is not None for p in payloads),
+        f"recall hits must resolve to entries: {payloads}",
+    )
+
+
 @test("ai", "provider_500_gives_error_event")
 def _(ctx):
     stub = AiStub(mode="500")
