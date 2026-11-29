@@ -598,6 +598,29 @@ def _(ctx):
     check(re.search(r"prev: \d+ headwords from ", line), f"banner {line!r}")
 
 
+@test("cli", "export_text")
+def _(ctx):
+    out = ctx.gen / "export.jsonl"
+    p = run_cli(ctx, [str(ctx.fixture("basic")), "--export-text", str(out)])
+    eq(p.returncode, 0, "exit code")
+    lines = out.read_text(encoding="utf-8").splitlines()
+    check(len(lines) > 0, "no exported entries")
+    rows = [json.loads(line) for line in lines]
+    check(all({"dict", "k_id", "word", "text"} <= set(r) for r in rows), "missing field")
+    check(all(r["text"].strip() for r in rows), "blank text row")
+    contains(p.stderr, f"exported {len(lines)} entries", "stderr summary")
+    eq(p.stdout, "", "stdout stays clean with a file target")
+
+
+@test("cli", "export_text_stdout")
+def _(ctx):
+    p = run_cli(ctx, [str(ctx.fixture("basic")), "--export-text", "-"])
+    eq(p.returncode, 0, "exit code")
+    rows = [json.loads(line) for line in p.stdout.splitlines()]
+    check(len(rows) > 0, "no entries on stdout")
+    contains(p.stderr, "exported", "summary goes to stderr")
+
+
 @test("cli", "banner_multi")
 def _(ctx):
     srv = ctx.server([ctx.gen / "multi"])

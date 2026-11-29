@@ -8,6 +8,8 @@
 
 mod ai;
 mod mdict;
+mod revlook;
+mod text;
 
 use actix_web::http::StatusCode;
 use actix_web::web::Bytes;
@@ -1197,6 +1199,101 @@ fn rpc_redirect(state: &AppState, dict: &Dict, params: &Value) -> Result<Value, 
     Ok(Value::Null)
 }
 
+/// Dump every entry as JSONL, one object per line: dict, k_id, word, text.
+/// Feeds the offline reverse-lookup corpus build; the server never calls it.
+fn export_text(dicts: &[Arc<Dict>], out: &Path) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+
+    let mut sink: Box<dyn Write> = if out == Path::new("-") {
+        Box::new(std::io::stdout().lock())
+    } else {
+        Box::new(BufWriter::new(fs::File::create(out)?))
+    };
+    let (mut kept, mut blank, mut failed) = (0u64, 0u64, 0u64);
+    for dict in dicts {
+        for k_id in 0..dict.mdx.count() as u32 {
+            let Ok(Some(word)) = dict.mdx.word(k_id) else {
+                failed += 1;
+                continue;
+            };
+            let text = dict
+                .mdx
+                .text(k_id)
+                .ok()
+                .flatten()
+                .map(|body| text::plain(&body))
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                blank += 1;
+                continue;
+            }
+            let line = json!({"dict": dict.name, "k_id": k_id, "word": word, "text": text});
+            writeln!(sink, "{line}")?;
+            kept += 1;
+        }
+    }
+    sink.flush()?;
+    eprintln!(
+        "prev: exported {kept} entries ({blank} without text, {failed} unreadable) to {}",
+        out.display()
+    );
+    Ok(())
+}
+
+/// Entries the reverse dictionary can answer with: a Latin headword and a
+/// readable body. Chinese headwords are skipped because the answer must be an
+/// English word.
+fn rev_index(dicts: &[Arc<Dict>]) -> revlook::Index {
+    let mut rows = Vec::new();
+    for dict in dicts {
+        for k_id in 0..dict.mdx.count() as u32 {
+            let Ok(Some(word)) = dict.mdx.word(k_id) else {
+                continue;
+            };
+            let latin = word.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+                && !word.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+            if !latin {
+                continue;
+            }
+            let Some(body) = dict.mdx.text(k_id).ok().flatten() else {
+                continue;
+            };
+            let text = text::plain(&body);
+            // Pinyin index pages carry synthetic Latin keys like "zrxb".
+            if text.trim().is_empty() || text.contains("拼音首字母") {
+                continue;
+            }
+            rows.push((dict.id as u32, k_id, word.to_string(), text));
+        }
+    }
+    revlook::Index::build(rows)
+}
+
+/// Score one query per line from FILE ("-" for stdin) and print one JSON line
+/// per query. Used by tools/rev_eval.py to score the shipped index.
+fn rev_queries(dicts: &[Arc<Dict>], path: &Path) -> std::io::Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+
+    let reader: Box<dyn BufRead> = if path == Path::new("-") {
+        Box::new(BufReader::new(std::io::stdin()))
+    } else {
+        Box::new(BufReader::new(fs::File::open(path)?))
+    };
+    let index = rev_index(dicts);
+    eprintln!("prev: indexed {} entries", index.len());
+    let mut out = std::io::stdout().lock();
+    for line in reader.lines() {
+        let query = line?;
+        let hits: Vec<Value> = index
+            .search(&query, 5)
+            .into_iter()
+            .map(|hit| json!({"word": hit.word, "dict": hit.dict, "k_id": hit.k_id, "score": hit.score}))
+            .collect();
+        writeln!(out, "{}", json!({"query": query, "hits": hits}))?;
+    }
+    out.flush()
+}
+
 fn help() -> ! {
     println!(
         "prev — single-file MDict (.mdx) viewer\n\
@@ -1205,6 +1302,8 @@ fn help() -> ! {
          \n\
          \x20 <path>          .mdx file, or a directory searched for *.mdx\n\
          \x20 -g, --group NAME add the paths listed in NAME.txt\n\
+         \x20 --export-text FILE  write every entry as JSONL and exit (- for stdout)\n\
+         \x20 --rev-query FILE  score queries against the local index, one per line (- for stdin)\n\
          \x20 --port N        listen port on 127.0.0.1 (default 3030)\n\
          \x20 --base PATH     public mount prefix (default /mdx-preview)\n\
          \x20 -h, --help      show this help\n\
@@ -1403,6 +1502,8 @@ async fn main() -> std::io::Result<()> {
     let mut groups: Vec<String> = Vec::new();
     let mut port: u16 = 3030;
     let mut base = std::env::var("PREVIEW_BASE").unwrap_or_else(|_| "/mdx-preview".into());
+    let mut export_path: Option<PathBuf> = None;
+    let mut rev_query: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -1414,6 +1515,10 @@ async fn main() -> std::io::Result<()> {
             }
             "--base" | "-b" => base = args.next().unwrap_or_else(|| usage()),
             "--group" | "-g" => groups.push(args.next().unwrap_or_else(|| usage())),
+            "--export-text" => {
+                export_path = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())))
+            }
+            "--rev-query" => rev_query = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
             "--help" | "-h" => help(),
             "--version" | "-V" => version(),
             _ => inputs.push(a),
@@ -1457,6 +1562,22 @@ async fn main() -> std::io::Result<()> {
         std::process::exit(1);
     }
     let _ = BASE.set(base.clone());
+
+    if let Some(path) = export_path.as_deref() {
+        if let Err(e) = export_text(&dicts, path) {
+            eprintln!("prev: export failed: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if let Some(path) = rev_query.as_deref() {
+        if let Err(e) = rev_queries(&dicts, path) {
+            eprintln!("prev: rev-query failed: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
 
     let total: usize = dicts.iter().map(|d| d.mdx.count()).sum();
     if dicts.len() == 1 {

@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 
 CJK = re.compile(r"[\u4e00-\u9fff]")
@@ -134,12 +135,14 @@ def report(results, lenient):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("bm25", "score"))
+    ap.add_argument("mode", choices=("bm25", "score", "run"))
     ap.add_argument("--corpus", help="JSONL from prev --export-text")
     ap.add_argument("--cases", default=DEFAULT_CASES)
     ap.add_argument("--results", help="result JSON to score")
     ap.add_argument("--pool", choices=("all", "english"), default="all")
     ap.add_argument("--json", help="write per-case results here")
+    ap.add_argument("--binary", help="prev binary for run mode")
+    ap.add_argument("--dicts", nargs="+", help="dictionary paths for run mode")
     args = ap.parse_args()
 
     if args.mode == "score":
@@ -148,6 +151,31 @@ def main():
         return
 
     cases = json.load(open(args.cases))
+
+    if args.mode == "run":
+        queries = "\n".join(c["query"] for c in cases) + "\n"
+        p = subprocess.run(
+            [args.binary, *args.dicts, "--rev-query", "-"],
+            input=queries,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if p.returncode != 0:
+            sys.exit(f"prev failed: {p.stderr.strip()}")
+        rows = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+        if len(rows) != len(cases):
+            sys.exit(f"expected {len(cases)} result lines, got {len(rows)}")
+        results = [
+            {"word": c["word"], "query": c["query"], "candidates": [h["word"] for h in row["hits"]]}
+            for c, row in zip(cases, rows)
+        ]
+        if args.json:
+            json.dump({"results": results, "raw": rows}, open(args.json, "w"), ensure_ascii=False, indent=1)
+        report(results, False)
+        report(results, True)
+        return
+
     docs = load_docs(args.corpus, args.pool)
     if not docs:
         sys.exit(f"no usable documents in {args.corpus} for pool={args.pool}")
