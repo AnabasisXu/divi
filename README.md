@@ -43,6 +43,8 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
   -g, --group NAME 追加 NAME.txt 里列出的路径（可重复）
   --port N        监听端口，默认 3030（只绑定 127.0.0.1）
   --base PATH     公开挂载前缀，默认 /mdx-preview
+  --export-text FILE  把每个词条导出成一行 JSON 后退出（- 表示标准输出）
+  --rev-query FILE    对本地索引跑一批查询，每行一条，打印 JSON 结果（- 表示标准输入）
   -h, --help      输出版本与用法后退出
   -V, --version   输出程序版本
 ```
@@ -108,7 +110,9 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 
 用一段中文描述找英语单词或固定搭配：输入「在被子里放屁，还把被子盖住」，第一条候选通常是 `Dutch oven`。
 
-这个功能**默认关闭**：不设 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时 `prev` 完全不联网，`POST {base}/api/ai/find` 返回 503。没有内置模型。
+查询先走本地 BM25 召回，够强就直接返回，不调 provider。没配置 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时，召回有结果就照常返回，`prev` 不联网也能用；召回为空才返回 503。没有内置模型。
+
+召回只索引词头是拉丁字母的词条，命中带 `dict` 与 `k_id`，点开就是词条。召回分数不够时才叫模型，召回出 3 条、模型补 2 条，重复的丢掉，总数仍是 5。
 
 ### 配置
 
