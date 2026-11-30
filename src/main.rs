@@ -9,6 +9,7 @@
 mod ai;
 mod aitools;
 mod mdict;
+mod reverse;
 
 use actix_web::http::StatusCode;
 use actix_web::web::Bytes;
@@ -1619,6 +1620,7 @@ fn help() -> ! {
         "prev — single-file MDict (.mdx) viewer\n\
          \n\
          usage: prev <path>... [-g GROUP]... [--ai-config FILE] [--port N] [--base PATH]\n\
+         \x20      prev rev <path>... --gloss TERMS [--gloss TERMS]... [-n N] [--json]\n\
          \n\
          \x20 <path>            .mdx file, or a directory searched for *.mdx\n\
          \x20 -g, --group NAME   add the paths listed in NAME.txt\n\
@@ -1627,6 +1629,13 @@ fn help() -> ! {
          \x20 --base PATH       public mount prefix (default /mdx-preview)\n\
          \x20 -h, --help        show this help\n\
          \x20 -V, --version     print the version\n\
+         \n\
+         rev finds headwords from meaning instead of spelling. Each --gloss is one\n\
+         concept whose comma-separated terms are alternatives; concepts are ANDed.\n\
+         \x20 --gloss A,B       one concept, e.g. --gloss 穷,困 --gloss 迟钝\n\
+         \x20 --head WORD       a word the user named; ranks headwords repeating it\n\
+         \x20 -n N              print N hits (default 5)\n\
+         \x20 --json            machine-readable plan, answer, and hits\n\
          \n\
          groups: NAME.txt under $PREVIEW_GROUP_DIR, else %APPDATA%\\prev\\groups\n\
          (POSIX: $XDG_CONFIG_HOME/prev/groups); one path per line, # comments,\n\
@@ -1645,6 +1654,94 @@ fn version() -> ! {
 fn usage() -> ! {
     eprintln!("prev: invalid arguments; try --help");
     std::process::exit(2);
+}
+
+/// Comma-separated alternatives: `--gloss 穷,困,贫`. Both comma forms are
+/// accepted, and blanks are dropped so a trailing comma cannot add an
+/// alternative that never matches anything.
+fn terms(raw: &str) -> Vec<String> {
+    raw.split([',', '，'])
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `prev rev`: print the ranked answer and exit. No server and no provider, so
+/// a wrong answer is reproduced with the same command that showed it.
+fn run_reverse(dicts: &[Arc<Dict>], plan: reverse::Plan, limit: usize, as_json: bool) {
+    // Build every index first so the number below is the search. The build logs
+    // its own timing to stderr, where it cannot hide inside the answer.
+    for dict in dicts {
+        let _ = dict.gloss();
+    }
+    let started = std::time::Instant::now();
+    let answer = reverse::search(dicts, &plan, limit);
+    if as_json {
+        let items: Vec<Value> = answer
+            .hits
+            .iter()
+            .map(|hit| {
+                let matched: Vec<&str> = hit
+                    .matched
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|term| !term.is_empty())
+                    .collect();
+                json!({
+                    "dict": hit.dict,
+                    "dict_name": dicts[hit.dict].name,
+                    "k_id": hit.k_id,
+                    "word": hit.word,
+                    "matched": matched,
+                    "groups": hit.matched.iter().filter(|term| !term.is_empty()).count(),
+                    "snippet": hit.snippet(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({
+                "groups": plan.groups.len(),
+                "complete": answer.complete,
+                "indexed": answer.indexed,
+                "verified": answer.verified,
+                "ms": started.elapsed().as_millis(),
+                "items": items,
+            })
+        );
+        return;
+    }
+    if !answer.indexed {
+        println!("prev: a dictionary has no gloss index and was skipped");
+    }
+    if answer.hits.is_empty() {
+        println!("prev: no entry matched all {} groups", plan.groups.len());
+        return;
+    }
+    println!(
+        "prev: {} hit(s) after reading {} bodies, {} groups, {} ms{}",
+        answer.hits.len(),
+        answer.verified,
+        plan.groups.len(),
+        started.elapsed().as_millis(),
+        if answer.complete { "" } else { ", partial" }
+    );
+    for (i, hit) in answer.hits.iter().enumerate() {
+        println!("{}. {}  [{}]", i + 1, hit.word, dicts[hit.dict].name);
+        let matched: Vec<&str> = hit
+            .matched
+            .iter()
+            .map(String::as_str)
+            .filter(|term| !term.is_empty())
+            .collect();
+        println!(
+            "   match: {} of {}",
+            if matched.is_empty() { "-".to_string() } else { matched.join(" / ") },
+            plan.groups.len()
+        );
+        println!("   {}", hit.snippet());
+    }
 }
 
 /// Directory searched by `-g NAME`; `--group ./file.txt` bypasses it.
@@ -1845,10 +1942,20 @@ async fn main() -> std::io::Result<()> {
     let mut port: u16 = 3030;
     let mut base = std::env::var("PREVIEW_BASE").unwrap_or_else(|_| "/mdx-preview".into());
     let mut ai_config_path: Option<PathBuf> = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    // `prev rev` answers a meaning query and exits. It is the only mode that
+    // sets the plan, so a server started by mistake cannot run one.
+    let reverse = args.peek().map(String::as_str) == Some("rev");
+    if reverse {
+        args.next();
+    }
+    let mut gloss_groups: Vec<Vec<String>> = Vec::new();
+    let mut head_terms: Vec<String> = Vec::new();
+    let mut rev_limit: usize = 5;
+    let mut rev_json = false;
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--port" | "-p" => {
+            "--port" | "-p" if !reverse => {
                 port = args
                     .next()
                     .and_then(|v| v.parse().ok())
@@ -1861,8 +1968,27 @@ async fn main() -> std::io::Result<()> {
             }
             "--help" | "-h" => help(),
             "--version" | "-V" => version(),
+            "--gloss" | "--head" | "-n" | "--json" if !reverse => usage(),
+            "--gloss" => gloss_groups.push(
+                args.next()
+                    .map(|raw| terms(&raw))
+                    .unwrap_or_default(),
+            ),
+            "--head" => head_terms.push(args.next().unwrap_or_else(|| usage())),
+            "-n" => {
+                rev_limit = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n: &usize| *n > 0)
+                    .unwrap_or_else(|| usage())
+            }
+            "--json" => rev_json = true,
             _ => inputs.push(a),
         }
+    }
+    if reverse && gloss_groups.iter().all(Vec::is_empty) {
+        eprintln!("prev: rev needs at least one --gloss TERMS");
+        std::process::exit(2);
     }
     for spec in &groups {
         match load_group(spec) {
@@ -1912,6 +2038,19 @@ async fn main() -> std::io::Result<()> {
         );
     } else {
         println!("prev: {} dictionaries, {total} entries", dicts.len());
+    }
+
+    if reverse {
+        run_reverse(
+            &dicts,
+            reverse::Plan {
+                groups: gloss_groups,
+                head: head_terms,
+            },
+            rev_limit,
+            rev_json,
+        );
+        std::process::exit(0);
     }
 
     let ai_path = ai_config_path.or_else(default_ai_config);
@@ -2072,6 +2211,48 @@ mod tests {
             &tool("lookup_concept", json!({"concept": "四字页", "dict": 0})),
         );
         assert_eq!(words(&out), vec!["一座皆惊", "一坐一起"]);
+    }
+
+    fn plan_of(groups: &[&[&str]]) -> reverse::Plan {
+        reverse::Plan {
+            groups: groups
+                .iter()
+                .map(|group| group.iter().map(|term| term.to_string()).collect())
+                .collect(),
+            head: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fixture_reverse_ands_the_groups() {
+        let answer = reverse::search(&tiny(), &plan_of(&[&["穷"], &["说话"]]), 5);
+        assert!(answer.complete, "{:?}", answer.hits.len());
+        assert_eq!(
+            answer.hits.first().map(|hit| hit.word.as_str()),
+            Some("人穷嘴碎")
+        );
+    }
+
+    #[test]
+    fn fixture_reverse_downgrades_to_partial() {
+        // "zzz" has no posting at all, so the second group cannot be met.
+        let answer = reverse::search(&tiny(), &plan_of(&[&["穷"], &["zzz"]]), 5);
+        assert!(!answer.complete);
+        assert!(!answer.hits.is_empty());
+        assert!(answer.hits.iter().all(|hit| hit.matched[1].is_empty()));
+    }
+
+    #[test]
+    fn fixture_reverse_repeats_itself() {
+        let plan = plan_of(&[&["穷"], &["文"]]);
+        let ids = |plan: &reverse::Plan| -> Vec<u32> {
+            reverse::search(&tiny(), plan, 5)
+                .hits
+                .iter()
+                .map(|hit| hit.k_id)
+                .collect()
+        };
+        assert_eq!(ids(&plan), ids(&plan));
     }
 
     fn rw(body: &str) -> String {

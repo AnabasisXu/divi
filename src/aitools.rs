@@ -538,6 +538,12 @@ impl GlossIndex {
     pub(crate) fn candidates(&self, needle: &str) -> Option<Vec<u32>> {
         intersect(&self.postings, needle)
     }
+
+    /// Character postings, read-only. Reverse lookup ranks over the index the
+    /// gloss search already builds instead of paying for a second copy.
+    pub(crate) fn postings(&self) -> &HashMap<char, Vec<u32>> {
+        &self.postings
+    }
 }
 
 /// Navigation pages list every headword as an `entry://` link and define
@@ -887,7 +893,7 @@ fn query_hits(word: &str, needles: &[String]) -> usize {
 /// Gloss searches read the definition, not the whole entry: quotations and
 /// examples repeat common characters and would bury the entry that defines the
 /// relation.
-fn gloss_body(dict: &Dict, k_id: u32) -> Option<String> {
+pub(crate) fn gloss_body(dict: &Dict, k_id: u32) -> Option<String> {
     let raw = raw_body(dict, k_id)?;
     Some(strip_html(definition_region(&raw).unwrap_or(&raw)))
 }
@@ -981,7 +987,7 @@ fn is_cjk(ch: char) -> bool {
     matches!(ch, '\u{4e00}'..='\u{9fff}')
 }
 
-fn snippet_at(text: &str, needle: &str) -> String {
+pub(crate) fn snippet_at(text: &str, needle: &str) -> String {
     let lower = text.to_lowercase();
     let Some(pos) = lower.find(needle) else {
         return truncate(text, SNIPPET_RADIUS * 2).0;

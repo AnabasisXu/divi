@@ -49,6 +49,23 @@ python3 tools/prevtest.py run --suite ui --artifacts ./artifacts
 | perf | 启动、索引、RSS、200 次 lookup 的 p50/p95 |
 | ui | 焦点、过滤高亮、键盘选词、F5、Ctrl+L/R/P、词典切换、Alt+1、历史、拖动分栏、热重载；每步截图 |
 
+## 反向查词评测
+
+`prev rev` 跑的是确定性内核：每个 `--gloss` 是一个概念，逗号分隔的多个词是同一概念的备选，概念之间是 AND。排序、置信和片段都由 Rust 决定，没有 provider 参与，同一条命令可以复现同一个答案。
+
+```sh
+./prev rev idiom.mdx --gloss 穷 --gloss 迟钝 -n 5         # 文本输出
+./prev rev idiom.mdx --gloss 穷,困 --gloss 迟钝 --json    # 机器可读
+python3 tools/reverse_eval.py --binary ./prev --dict idiom.mdx
+```
+
+`reverse_eval.py` 跑 13 条成语用例。计划（桥接词）由人工给出，所以它衡量的是排序本身，不衡量「从问题里选出桥接词」——那是模型的事，不在这个循环里。
+
+基线（2026-12-01，`idiom.mdx` 85,812 词头，84161 条入索引，1,819,347 postings，Windows release 产物）：
+
+- 索引构建 3.0 s，建好之后单次查询 < 1 ms（读 2–3 条正文）
+- Top1 13/13，Top3 13/13，13 条全部 complete
+
 ## 在 build 上运行
 
 ```sh
