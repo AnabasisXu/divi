@@ -9,6 +9,7 @@
 mod ai;
 mod aitools;
 mod mdict;
+mod reverse;
 
 use actix_web::http::StatusCode;
 use actix_web::web::Bytes;
@@ -1886,6 +1887,138 @@ mod tests {
             &tool("lookup_concept", json!({"concept": "四字页", "dict": 0})),
         );
         assert_eq!(words(&out), vec!["一座皆惊", "一坐一起"]);
+    }
+
+    // ---- reverse lookup: one plan in, one deterministic ranking out ----
+
+    use crate::reverse::{Lookup, QueryPlan};
+
+    fn plan(groups: &[Vec<&str>]) -> QueryPlan {
+        QueryPlan::from_groups(groups)
+    }
+
+    fn heads(got: &Lookup) -> Vec<String> {
+        match got {
+            Lookup::Answer(hit) => vec![hit.head.clone()],
+            Lookup::Shortlist(hits) => hits.iter().map(|hit| hit.head.clone()).collect(),
+        }
+    }
+
+    fn synthetic(head: &str, body: &str, groups: &[bool]) -> crate::reverse::Hit {
+        crate::reverse::Hit {
+            dict: 0,
+            k_id: 1,
+            head: head.to_string(),
+            body: body.to_string(),
+            groups_hit: groups.to_vec(),
+            head_hits: 0,
+            listing: false,
+        }
+    }
+
+    #[test]
+    fn plan_groups_find_the_bridge() {
+        let got = crate::reverse::reverse_lookup(
+            &tiny(),
+            &plan(&[vec!["穷", "困", "贫"], vec!["诗", "文"]]),
+        );
+        // Ranking is the claim, not which way the fold lands.
+        let listed = heads(&got);
+        assert!(listed.len() <= 10, "{listed:?}");
+        assert_eq!(listed.first().map(String::as_str), Some("穷而后工"));
+    }
+
+    /// The plan that motivated the refactor, against whatever dictionary
+    /// `PREV_EVAL_MDX` names. Skipped when the variable is unset so the normal
+    /// suite needs no dictionary.
+    #[test]
+    fn real_dictionary_ranks_the_golden_plan() {
+        let Ok(path) = std::env::var("PREV_EVAL_MDX") else {
+            eprintln!("PREV_EVAL_MDX unset, skipping the real-dictionary check");
+            return;
+        };
+        let path = PathBuf::from(path);
+        let mdx = open(&path).expect("dictionary opens");
+        let dicts = vec![Arc::new(Dict::new(0, path, mdx))];
+        let got = crate::reverse::reverse_lookup(
+            &dicts,
+            &plan(&[vec!["穷", "困", "贫"], vec!["诗", "文"]]),
+        );
+        let listed = match &got {
+            Lookup::Answer(hit) => vec![hit.head.clone()],
+            Lookup::Shortlist(hits) => hits.iter().map(|hit| hit.head.clone()).collect(),
+        };
+        let at = listed.iter().position(|head| head == "穷而后工");
+        let shown: Vec<&str> = listed.iter().take(5).map(String::as_str).collect();
+        eprintln!("缺钱 × 文学 -> {shown:?}, 穷而后工 at {at:?}");
+        assert!(!listed.is_empty(), "both groups are common; 0 candidates is a bug");
+        assert!(at.is_some_and(|at| at < 5), "{shown:?}");
+    }
+
+    #[test]
+    fn selective_plan_answers_alone() {
+        let got = crate::reverse::reverse_lookup(&tiny(), &plan(&[vec!["地位"], vec!["残忍"]]));
+        let Lookup::Answer(hit) = &got else {
+            panic!("one entry covers both groups: {:?}", heads(&got))
+        };
+        assert_eq!(hit.head, "位极则残");
+    }
+
+    #[test]
+    fn plan_without_intersection_still_returns_candidates() {
+        let got = crate::reverse::reverse_lookup(
+            &tiny(),
+            &plan(&[vec!["穷"], vec!["妖怪"]]),
+        );
+        let Lookup::Shortlist(hits) = got else {
+            panic!("a half-covered plan is a shortlist, not an answer");
+        };
+        assert!(!hits.is_empty(), "an OR fallback must not return nothing");
+        assert_eq!(hits[0].groups_hit, vec![true, false]);
+        assert!(hits[0].body.contains('穷'), "{}", hits[0].body);
+    }
+
+    #[test]
+    fn head_term_outranks_body_only_hits() {
+        let mut plan = plan(&[vec!["穷"]]);
+        plan.head_terms = vec!["人穷嘴碎".to_string()];
+        let got = crate::reverse::reverse_lookup(&tiny(), &plan);
+        assert_eq!(
+            heads(&got).first().map(String::as_str),
+            Some("人穷嘴碎"),
+            "{:?}",
+            heads(&got)
+        );
+    }
+
+    #[test]
+    fn coverage_outranks_a_shorter_body() {
+        let mut hits = vec![
+            synthetic("短", "穷", &[true, false]),
+            synthetic("长", "穷而后工，文人越是穷困不得志，诗文就写得越好。", &[true, true]),
+        ];
+        crate::reverse::rank(&mut hits, &plan(&[vec!["穷"], vec!["文"]]));
+        assert_eq!(hits[0].head, "长");
+    }
+
+    #[test]
+    fn closer_groups_outrank_scattered_terms() {
+        let mut hits = vec![
+            synthetic("散", "穷苦的人后来写了许多文章", &[true, true]),
+            synthetic("近", "穷文", &[true, true]),
+        ];
+        crate::reverse::rank(&mut hits, &plan(&[vec!["穷"], vec!["文"]]));
+        assert_eq!(hits[0].head, "近");
+    }
+
+    #[test]
+    fn shorter_body_wins_at_equal_coverage_and_span() {
+        let mut hits = vec![
+            synthetic("长", "穷文穷文穷文穷文穷文", &[true, true]),
+            synthetic("短", "穷文", &[true, true]),
+        ];
+        crate::reverse::rank(&mut hits, &plan(&[vec!["穷"], vec!["文"]]));
+        assert_eq!(hits[0].head, "短");
     }
 
     fn rw(body: &str) -> String {

@@ -470,6 +470,11 @@ pub(crate) struct GlossIndex {
 }
 
 impl GlossIndex {
+    /// Character postings, for callers that rank instead of filtering.
+    pub(crate) fn postings(&self) -> &HashMap<char, Vec<u32>> {
+        &self.postings
+    }
+
     /// Index a whole dictionary, or give up when the postings would outgrow
     /// `GLOSS_INDEX_MAX_POSTINGS`; the caller then falls back to a bounded scan.
     /// Decompression dominates the build, so k_ids are split across workers and
@@ -887,7 +892,7 @@ fn query_hits(word: &str, needles: &[String]) -> usize {
 /// Gloss searches read the definition, not the whole entry: quotations and
 /// examples repeat common characters and would bury the entry that defines the
 /// relation.
-fn gloss_body(dict: &Dict, k_id: u32) -> Option<String> {
+pub(crate) fn gloss_body(dict: &Dict, k_id: u32) -> Option<String> {
     let raw = raw_body(dict, k_id)?;
     Some(strip_html(definition_region(&raw).unwrap_or(&raw)))
 }
