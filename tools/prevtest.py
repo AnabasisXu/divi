@@ -820,6 +820,20 @@ def _(ctx):
     contains(srv.get("/api/d/9/item/1").text, "unknown dictionary", "error body")
 
 
+@test("http", "export")
+def _(ctx):
+    srv = ctx.server([ctx.dict_file("machine-translate", "machine-translate.mdx")])
+    count = json.loads(srv.get("/api/parser").text)["dicts"][0]["count"]
+    r = srv.get("/api/export?dict=0&q=&regex=0&desc=0")
+    eq(r.status, 200, "export status")
+    contains(r.headers.get("content-disposition", ""), "attachment", "export attachment")
+    contains(r.text, "<!DOCTYPE html>", "export doctype")
+    contains(r.text, "命中", "export title count")
+    eq(r.text.count('<div class="entry">'), count, "all entries exported")
+    eq(srv.get("/api/export?dict=9&q=").status, 404, "unknown dictionary")
+    eq(srv.get("/api/export?dict=0&q=%28&regex=1").status, 500, "invalid regex")
+
+
 @test("http", "lookup")
 def _(ctx):
     srv = two_dict_server(ctx)
@@ -915,6 +929,21 @@ def _(ctx):
         check(not (first_words & second_words), "pages overlap")
         desc = ws.rpc("suggest_words", ["", 0, True])["result"]
         check(desc["items"][0][0] != first["items"][0][0], "desc order differs")
+    finally:
+        ws.close()
+
+
+@test("ws", "count_words")
+def _(ctx):
+    srv = ctx.server([ctx.dict_file("machine-translate", "machine-translate.mdx")])
+    count = json.loads(srv.get("/api/parser").text)["dicts"][0]["count"]
+    ws = srv.ws()
+    try:
+        eq(ws.rpc("count_words", [""])["result"]["hits"], count, "empty query counts all")
+        eq(ws.rpc("count_words", [".*", True])["result"]["hits"], count, "regex all")
+        first = ws.rpc("suggest_words", ["", 0, False])["result"]["items"][0][0]
+        check(ws.rpc("count_words", [first])["result"]["hits"] >= 1, "substring count")
+        check("invalid regex" in ws.rpc("count_words", ["(", True])["error"], "bad regex errors")
     finally:
         ws.close()
 
