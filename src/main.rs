@@ -321,6 +321,7 @@ fn routes(cfg: &mut web::ServiceConfig) {
         .service(parser)
         .service(item)
         .service(lookup)
+        .service(export)
         .service(res_file)
         .service(dist)
         .service(favicon)
@@ -543,7 +544,7 @@ async fn lookup(path: web::Path<(usize, String)>, state: web::Data<AppState>) ->
     let Some(dict) = state.dicts.get(d).cloned() else {
         return unknown_dict();
     };
-    let found = web::block(move || dict.mdx.suggest_page(&word, 0, PAGE_SIZE, false)).await;
+    let found = web::block(move || dict.mdx.suggest_page(&word, 0, PAGE_SIZE, false, false)).await;
     match found {
         Ok(Ok((hits, has_more))) => {
             HttpResponse::Ok().json(json!({"items": hits, "has_more": has_more}))
@@ -551,6 +552,165 @@ async fn lookup(path: web::Path<(usize, String)>, state: web::Data<AppState>) ->
         Ok(Err(e)) => index_error(e),
         Err(e) => index_error(e.to_string()),
     }
+}
+
+/// Export ceiling. A full dictionary can be hundreds of MB of decompressed
+/// entries; stopping at 32 MB keeps one download from pinning the process.
+const EXPORT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+const EXPORT_CSS: &str = "\
+body{font-family:\"Segoe UI\",\"Microsoft YaHei\",system-ui,sans-serif;line-height:1.6;\
+max-width:52em;margin:2em auto;padding:0 1em;color:#1f2328}\
+h1{font-size:1.3em;border-bottom:1px solid #cbd3dd;padding-bottom:.4em}\
+.meta{color:#6b7280;font-size:.9em}\
+.entry{border-bottom:1px solid #e3e8ee;padding:.8em 0}\
+.entry h2{font-size:1.1em;margin:0 0 .4em}\
+.entry img{max-width:100%}\
+.err{color:#b42318}";
+
+/// `GET /api/export?dict=0|union&q=…&regex=0|1&desc=0|1`
+///
+/// Downloads every matching entry as one self-contained HTML file. Built on the
+/// blocking pool because it decompresses each matched record.
+#[get("/api/export")]
+async fn export(
+    query: web::Query<std::collections::HashMap<String, String>>,
+    state: web::Data<AppState>,
+) -> impl Responder {
+    let q = query.get("q").cloned().unwrap_or_default();
+    let regex = query.get("regex").map(|v| v == "1").unwrap_or(false);
+    let desc = query.get("desc").map(|v| v == "1").unwrap_or(false);
+    let source = query.get("dict").cloned().unwrap_or_default();
+    let (dicts, label) = if source == "union" {
+        (state.dicts.clone(), "联合查词".to_string())
+    } else {
+        let Some(dict) = source
+            .parse::<usize>()
+            .ok()
+            .and_then(|i| state.dicts.get(i))
+            .cloned()
+        else {
+            return unknown_dict();
+        };
+        (vec![dict.clone()], dict.name.clone())
+    };
+    if dicts.is_empty() {
+        return unknown_dict();
+    }
+    let name = label.clone();
+    let text = q.clone();
+    let built = web::block(move || build_export(&dicts, &label, &text, regex, desc)).await;
+    match built {
+        Ok(Ok((html, hits, _))) => {
+            let filename = export_filename(&name, &q, hits);
+            let disposition = format!(
+                "attachment; filename=\"prev-export.html\"; filename*=UTF-8''{}",
+                percent_encoding::utf8_percent_encode(
+                    &filename,
+                    percent_encoding::NON_ALPHANUMERIC
+                )
+            );
+            HttpResponse::Ok()
+                .content_type("text/html; charset=utf-8")
+                .insert_header(("Content-Disposition", disposition))
+                .insert_header(("Cache-Control", "no-store"))
+                .body(html)
+        }
+        Ok(Err(e)) => HttpResponse::InternalServerError().body(format!("EXPORT_ERROR: {e}")),
+        Err(e) => HttpResponse::InternalServerError().body(format!("EXPORT_ERROR: {e}")),
+    }
+}
+
+/// Build the standalone snapshot. Ids are collected before writing so the byte
+/// cap only truncates the file, never the reported hit total.
+fn build_export(
+    dicts: &[Arc<Dict>],
+    label: &str,
+    q: &str,
+    regex: bool,
+    desc: bool,
+) -> Result<(String, usize, bool), String> {
+    let mut groups: Vec<(&Arc<Dict>, Vec<u32>)> = Vec::with_capacity(dicts.len());
+    let mut hits = 0usize;
+    for dict in dicts {
+        let ids = dict.mdx.matching_ids(q, regex, desc)?;
+        hits += ids.len();
+        groups.push((dict, ids));
+    }
+    let mode = if regex { "正则" } else { "子串" };
+    let raw_shown = if q.is_empty() {
+        "全部词条".to_string()
+    } else {
+        q.to_string()
+    };
+    let shown = escape_html(&raw_shown);
+    let mut html = String::new();
+    html.push_str("<!DOCTYPE html>\n<html lang=\"zh\"><head><meta charset=\"utf-8\"><title>");
+    html.push_str(&escape_html(&format!("{label} · {raw_shown}")));
+    html.push_str("</title><style>");
+    html.push_str(EXPORT_CSS);
+    html.push_str("</style></head><body>\n<h1>");
+    html.push_str(&escape_html(&format!("{label} · 命中 {hits} 条")));
+    html.push_str("</h1>\n<p class=\"meta\">查询：");
+    html.push_str(&shown);
+    html.push_str(&format!("（{mode}）</p>\n"));
+    let mut written = 0usize;
+    let mut truncated = false;
+    'outer: for (dict, ids) in groups {
+        for id in ids {
+            if html.len() >= EXPORT_MAX_BYTES {
+                truncated = true;
+                break 'outer;
+            }
+            let word = dict.mdx.word(id).ok().flatten().unwrap_or("").to_string();
+            let body = match dict.mdx.text(id) {
+                Ok(Some(text)) => text,
+                Ok(None) => String::new(),
+                Err(e) => format!("<p class=\"err\">读取失败：{}</p>", escape_html(&e)),
+            };
+            html.push_str("<div class=\"entry\"><h2>");
+            html.push_str(&escape_html(&word));
+            html.push_str("</h2><div class=\"body\">");
+            html.push_str(&body);
+            html.push_str("</div></div>\n");
+            written += 1;
+        }
+    }
+    if truncated {
+        html.push_str(&format!(
+            "<p class=\"meta\">导出达到 32 MB 上限，仅包含前 {written} 条（共 {hits} 条）。</p>\n"
+        ));
+    }
+    html.push_str("</body></html>\n");
+    Ok((html, hits, truncated))
+}
+
+fn export_filename(label: &str, q: &str, hits: usize) -> String {
+    let mut term: String = if q.is_empty() {
+        "全部词条".to_string()
+    } else {
+        q.to_string()
+    };
+    term = term
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(40)
+        .collect();
+    let label: String = label.chars().take(40).collect();
+    format!("{label}-{term}-{hits}.html")
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn serve_resource(req: &HttpRequest, dict: &Dict, rel: &str) -> HttpResponse {
@@ -1299,8 +1459,9 @@ fn origin_allowed(req: &HttpRequest) -> bool {
 /// entry rendering or the event broadcasts.
 type RpcHandler = fn(&AppState, &Dict, &Value) -> Result<Value, String>;
 
-const RPC_METHODS: [(&str, RpcHandler); 6] = [
+const RPC_METHODS: [(&str, RpcHandler); 7] = [
     ("suggest_words", rpc_suggest_words),
+    ("count_words", rpc_count_words),
     ("load_text", rpc_load_text),
     ("random", rpc_random),
     ("initials", rpc_initials),
@@ -1342,9 +1503,18 @@ fn rpc_suggest_words(_: &AppState, dict: &Dict, params: &Value) -> Result<Value,
     let q = param_str(params, 0);
     let offset = param_usize(params, 1, 0);
     let desc = param_bool(params, 2);
-    let (hits, has_more) = dict.mdx.suggest_page(q, offset, PAGE_SIZE, desc)?;
+    let regex = param_bool(params, 3);
+    let (hits, has_more) = dict.mdx.suggest_page(q, offset, PAGE_SIZE, desc, regex)?;
     let items: Vec<[Value; 2]> = hits.into_iter().map(|(w, k)| [json!(w), json!(k)]).collect();
     Ok(json!({"items": items, "has_more": has_more}))
+}
+
+/// Total hits for the status bar. A separate method keeps paging O(page) while
+/// the count is the one full-index scan the search UI needs.
+fn rpc_count_words(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
+    let q = param_str(params, 0);
+    let regex = param_bool(params, 1);
+    Ok(json!({"hits": dict.mdx.count_matches(q, regex)?}))
 }
 
 /// Union search: one query against every loaded dictionary. Only lookups make
@@ -1352,7 +1522,8 @@ fn rpc_suggest_words(_: &AppState, dict: &Dict, params: &Value) -> Result<Value,
 fn rpc_union(state: &AppState, method: &str, params: &Value) -> Result<Value, String> {
     match method {
         "suggest_words" => rpc_suggest_union(state, params),
-        _ => Err("union mode only serves suggest_words".to_string()),
+        "count_words" => rpc_count_union(state, params),
+        _ => Err("union mode only serves suggest_words and count_words".to_string()),
     }
 }
 
@@ -1362,12 +1533,13 @@ fn rpc_suggest_union(state: &AppState, params: &Value) -> Result<Value, String> 
     // merge of every headword.
     let q = param_str(params, 0).trim();
     let desc = param_bool(params, 2);
+    let regex = param_bool(params, 3);
     let mut items = Vec::new();
     let mut failed = Vec::new();
     for dict in &state.dicts {
         // One unreadable dictionary (an unsupported compression, a damaged
         // block) must not take the whole union down; it is reported instead.
-        match dict.mdx.suggest_page(q, 0, PAGE_SIZE, desc) {
+        match dict.mdx.suggest_page(q, 0, PAGE_SIZE, desc, regex) {
             Ok((hits, _)) => {
                 for (word, k) in hits {
                     items.push((word, k, dict.id));
@@ -1377,6 +1549,20 @@ fn rpc_suggest_union(state: &AppState, params: &Value) -> Result<Value, String> 
         }
     }
     Ok(json!({"items": union_items(items), "has_more": false, "failed": failed}))
+}
+
+/// Union hit total: sum over dictionaries. A dictionary that fails to build
+/// its index is skipped here, matching `suggest_words` skipping it in the list.
+fn rpc_count_union(state: &AppState, params: &Value) -> Result<Value, String> {
+    let q = param_str(params, 0);
+    let regex = param_bool(params, 1);
+    let mut hits = 0usize;
+    for dict in &state.dicts {
+        if let Ok(n) = dict.mdx.count_matches(q, regex) {
+            hits += n;
+        }
+    }
+    Ok(json!({"hits": hits}))
 }
 
 /// Merge per-dictionary hits into one alphabetized list. Each item carries its
@@ -2033,6 +2219,20 @@ mod tests {
         for ext in ["txt", "png", "mdd", ""] {
             assert!(!is_hot_reloadable(Path::new(&format!("a.{ext}"))), "{ext}");
         }
+    }
+
+    #[test]
+    fn export_filename_keeps_it_a_single_name() {
+        assert_eq!(export_filename("成语词典", "a/b:c", 3), "成语词典-a_b_c-3.html");
+        assert_eq!(export_filename("d", "", 1), "d-全部词条-1.html");
+        let long = "长".repeat(60);
+        let name = export_filename("d", &long, 2);
+        assert!(name.chars().count() <= 2 + 40 + 40 + 5);
+    }
+
+    #[test]
+    fn export_escapes_entry_titles_but_not_bodies() {
+        assert_eq!(escape_html("a<b>&\"c\""), "a&lt;b&gt;&amp;&quot;c&quot;");
     }
 }
 

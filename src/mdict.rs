@@ -219,6 +219,43 @@ fn prefix_ids(words: &[String], sorted: &[u32], query: &str, limit: usize) -> Ve
     out
 }
 
+/// Headword filter shared by paging, counting, and export. An empty query
+/// matches everything, which keeps the browse list working after a search is
+/// cleared. Regexes are case-insensitive to match the old substring behaviour.
+enum WordMatcher {
+    All,
+    Substr(String),
+    Re(regex::Regex),
+}
+
+impl WordMatcher {
+    fn new(q: &str, regex: bool) -> Result<WordMatcher, String> {
+        if q.is_empty() {
+            return Ok(WordMatcher::All);
+        }
+        if regex {
+            regex::RegexBuilder::new(q)
+                .case_insensitive(true)
+                .build()
+                .map(WordMatcher::Re)
+                .map_err(|e| format!("invalid regex: {e}"))
+        } else {
+            Ok(WordMatcher::Substr(q.to_lowercase()))
+        }
+    }
+
+    /// Regexes see the original headword; running them on the lowercased copy
+    /// would break character classes such as `[A-Z]`. Substring search keeps
+    /// using the precomputed lowercase form so it stays allocation-free.
+    fn hit(&self, word: &str, lower: &str) -> bool {
+        match self {
+            WordMatcher::All => true,
+            WordMatcher::Substr(s) => lower.contains(s),
+            WordMatcher::Re(re) => re.is_match(word),
+        }
+    }
+}
+
 /// Where the key section lives in the mapped file.
 struct MdxLayout {
     width: usize,
@@ -499,28 +536,73 @@ impl Mdx {
             .collect())
     }
 
+    /// One page of headwords matching `q`. `regex` switches from a plain
+    /// lowercase substring to a case-insensitive regex.
     pub(crate) fn suggest_page(
         &self,
         q: &str,
         offset: usize,
         limit: usize,
         desc: bool,
+        regex: bool,
     ) -> Result<(Vec<(String, u32)>, bool), String> {
         let index = self.index()?;
-        let q = q.to_lowercase();
+        let matcher = WordMatcher::new(q, regex)?;
         let (items, has_more) = if desc {
-            self.page(index, (0..index.words.len()).rev(), &q, offset, limit)
+            self.page(index, (0..index.words.len()).rev(), &matcher, offset, limit)
         } else {
-            self.page(index, 0..index.words.len(), &q, offset, limit)
+            self.page(index, 0..index.words.len(), &matcher, offset, limit)
         };
         Ok((items, has_more))
+    }
+
+    /// Total headwords matching `q`, for the "命中 N 条" status text. This scans
+    /// the whole index; the page scan cannot report a total because it stops
+    /// after one page.
+    pub(crate) fn count_matches(&self, q: &str, regex: bool) -> Result<usize, String> {
+        let index = self.index()?;
+        let matcher = WordMatcher::new(q, regex)?;
+        Ok(index
+            .words
+            .iter()
+            .zip(&index.lower)
+            .filter(|(w, lower)| matcher.hit(w, lower))
+            .count())
+    }
+
+    /// Every matching entry id in list order, used by export. The ids are
+    /// collected first so the export byte cap cannot hide the true hit count.
+    pub(crate) fn matching_ids(
+        &self,
+        q: &str,
+        regex: bool,
+        desc: bool,
+    ) -> Result<Vec<u32>, String> {
+        let index = self.index()?;
+        let matcher = WordMatcher::new(q, regex)?;
+        let n = index.words.len();
+        let mut ids = Vec::new();
+        if desc {
+            for i in (0..n).rev() {
+                if matcher.hit(&index.words[i], &index.lower[i]) {
+                    ids.push((i + 1) as u32);
+                }
+            }
+        } else {
+            for i in 0..n {
+                if matcher.hit(&index.words[i], &index.lower[i]) {
+                    ids.push((i + 1) as u32);
+                }
+            }
+        }
+        Ok(ids)
     }
 
     fn page(
         &self,
         index: &KeyIndex,
         idxs: impl Iterator<Item = usize>,
-        q: &str,
+        matcher: &WordMatcher,
         offset: usize,
         limit: usize,
     ) -> (Vec<(String, u32)>, bool) {
@@ -528,7 +610,7 @@ impl Mdx {
         let mut skipped = 0;
         let mut has_more = false;
         for i in idxs {
-            if !q.is_empty() && !index.lower[i].contains(q) {
+            if !matcher.hit(&index.words[i], &index.lower[i]) {
                 continue;
             }
             if skipped < offset {
@@ -1085,5 +1167,49 @@ mod tests {
         unique.sort();
         unique.dedup();
         assert_eq!(unique.len(), 3);
+    }
+
+    fn selected(q: &str, regex: bool) -> Vec<&'static str> {
+        let words = ["人在旅途", "人生如短梦", "长短句", "人短"];
+        let m = WordMatcher::new(q, regex).expect("matcher");
+        words
+            .iter()
+            .copied()
+            .filter(|w| m.hit(w, &w.to_lowercase()))
+            .collect()
+    }
+
+    #[test]
+    fn regex_only_when_asked() {
+        assert!(selected("人.+?短", false).is_empty());
+        assert_eq!(selected("人.+?短", true), vec!["人生如短梦"]);
+        assert_eq!(selected("人短", false), vec!["人短"]);
+        assert_eq!(selected("人短", true), vec!["人短"]);
+    }
+
+    #[test]
+    fn empty_query_matches_everything() {
+        assert_eq!(selected("", false).len(), 4);
+        assert_eq!(selected("", true).len(), 4);
+    }
+
+    #[test]
+    fn invalid_regex_is_an_error_not_a_silent_miss() {
+        assert!(WordMatcher::new("人.+?短(", true).is_err());
+    }
+
+    #[test]
+    fn regex_is_case_insensitive() {
+        let m = WordMatcher::new("^ab", true).expect("matcher");
+        assert!(m.hit("abc", "abc"));
+    }
+
+    #[test]
+    fn regex_does_not_run_on_the_lowercased_copy() {
+        // `(?-i)` turns the builder's case-insensitivity back off, so this only
+        // matches when the original headword reaches the regex engine.
+        let m = WordMatcher::new("(?-i)^[A-Z]", true).expect("matcher");
+        assert!(m.hit("Alpha", "alpha"));
+        assert!(!m.hit("alpha", "alpha"));
     }
 }
