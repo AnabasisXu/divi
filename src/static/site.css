@@ -70,7 +70,8 @@ body {
     box-shadow: 0 0 0 2px rgba(39, 106, 173, 0.12);
 }
 
-#sort-btn {
+#sort-btn,
+#regex-btn {
     flex: 0 0 auto;
     width: 30px;
     height: 30px;
@@ -84,8 +85,15 @@ body {
     cursor: pointer;
 }
 
-#sort-btn:hover {
+#sort-btn:hover,
+#regex-btn:hover {
     background: var(--row-hover);
+}
+
+#regex-btn.active {
+    color: #fff;
+    background: var(--accent);
+    border-color: var(--accent);
 }
 
 #dict-row {

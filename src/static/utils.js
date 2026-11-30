@@ -25,6 +25,12 @@ var state = {
     selected: -1,
     base: 0,
     desc: false,
+    // Alt-toggle regex headword search; state survives reloads.
+    regex: false,
+    // Total matches for the current query, or null while counting/not counting.
+    hits: null,
+    // Server message when the regex (or index) cannot be read.
+    hitError: '',
     // Alt+V: moving the selection opens the entry instead of waiting for Enter.
     browse: false,
     // Sidebar source: the current dictionary, or -1 when Alt+M merges them all.
@@ -192,6 +198,9 @@ function highlight(word) {
         frag.appendChild(document.createTextNode(word));
         return frag;
     }
+    if (state.regex) {
+        return highlight_regex(word, frag);
+    }
     var lower = word.toLowerCase();
     var needle = q.toLowerCase();
     var at = 0;
@@ -203,6 +212,33 @@ function highlight(word) {
         mark.textContent = word.slice(hit, hit + needle.length);
         frag.appendChild(mark);
         at = hit + needle.length;
+    }
+    frag.appendChild(document.createTextNode(word.slice(at)));
+    return frag;
+}
+
+// The browser and the server use different regex engines; a pattern the server
+// accepts may still throw here, in which case the row is shown unhighlighted.
+function highlight_regex(word, frag) {
+    var re;
+    try { re = new RegExp(state.query, 'gi'); } catch (e) { re = null; }
+    if (!re) {
+        frag.appendChild(document.createTextNode(word));
+        return frag;
+    }
+    var at = 0;
+    var m;
+    while ((m = re.exec(word)) !== null) {
+        if (!m[0]) {  // zero-length match: step forward or loop forever
+            re.lastIndex++;
+            continue;
+        }
+        if (m.index > at) frag.appendChild(document.createTextNode(word.slice(at, m.index)));
+        var mark = document.createElement('mark');
+        mark.textContent = m[0];
+        frag.appendChild(mark);
+        at = m.index + m[0].length;
+        if (at >= word.length) break;
     }
     frag.appendChild(document.createTextNode(word.slice(at)));
     return frag;
@@ -248,6 +284,7 @@ function load_at(offset, done) {
     state.loadGen = gen;
     var query = state.query;
     var desc = state.desc;
+    var regex = state.regex;
     rpc_list(function (result, err) {
         if (gen !== state.gen) { // stale reply after a new search/jump
             // Only release the flag when no newer request owns it, otherwise
@@ -266,7 +303,7 @@ function load_at(offset, done) {
             load_more();
         }
         flush_pending();
-    }, 'suggest_words', query, offset, desc);
+    }, 'suggest_words', query, offset, desc, regex);
 }
 
 function load_more(done) {
@@ -293,6 +330,7 @@ function load_prev(done) {
     var want = start - offset;
     var query = state.query;
     var desc = state.desc;
+    var regex = state.regex;
     var old_height = els.list.scrollHeight;
     rpc_list(function (result) {
         if (gen !== state.gen) { if (done) done(false, 0); return; }
@@ -309,20 +347,51 @@ function load_prev(done) {
         els.list.scrollTop += els.list.scrollHeight - old_height;
         if (done) done(true, items.length);
         flush_pending();
-    }, 'suggest_words', query, offset, desc);
+    }, 'suggest_words', query, offset, desc, regex);
 }
 
 function search(query) {
     state.query = query;
     state.base = 0;
     clear_list();
+    request_count();
     load_at(0);
+}
+
+// The page scan stops after one page, so the total is a separate request. A
+// generation counter drops replies for a query the user already replaced.
+var countGen = 0;
+
+function clear_hits() {
+    countGen++;
+    state.hits = null;
+    state.hitError = '';
+}
+
+function request_count() {
+    var gen = ++countGen;
+    var q = state.query;
+    state.hits = null;
+    state.hitError = '';
+    update_status();
+    if (!q || !rpc) return;
+    rpc_list(function (result, err) {
+        if (gen !== countGen) return;
+        if (err) {
+            state.hitError = err;
+        } else {
+            state.hits = result && typeof result.hits === 'number' ? result.hits : 0;
+        }
+        update_status();
+    }, 'count_words', q, state.regex);
 }
 
 function jump(offset) {
     els.query.value = '';
     state.query = '';
     clear_list();
+    clear_hits();
+    update_status();
     var gen = state.gen;
     rpc_list(function (result) {
         if (gen !== state.gen) return;
@@ -551,6 +620,36 @@ function toggle_browse() {
     set_browse(!state.browse);
 }
 
+function render_regex_button() {
+    els.regexBtn.classList.toggle('active', state.regex);
+    els.regexBtn.title = state.regex
+        ? '正则搜索：已开启，点击关闭（词头按正则表达式匹配）'
+        : '正则搜索：点击开启（词头按正则表达式匹配）';
+}
+
+function set_regex(on) {
+    state.regex = !!on;
+    try { localStorage.setItem('preview.regex', state.regex ? '1' : '0'); } catch (e) { }
+    render_regex_button();
+    search(els.query.value.trim());
+}
+
+function toggle_regex() {
+    set_regex(!state.regex);
+}
+
+// Export what the left column is currently listing: the active dictionary, or
+// every dictionary when union search is on. The server answers with an
+// attachment, so navigating to the URL does not leave the page.
+function export_hits() {
+    if (!state.dicts.length) return;
+    var source = state.union ? 'union' : String(state.listDict);
+    window.location.href = mount('/api/export?dict=' + encodeURIComponent(source) +
+        '&q=' + encodeURIComponent(state.query) +
+        '&regex=' + (state.regex ? '1' : '0') +
+        '&desc=' + (state.desc ? '1' : '0'));
+}
+
 function set_order(desc) {
     state.desc = desc;
     try { localStorage.setItem('preview.desc', desc ? '1' : '0'); } catch (e) { }
@@ -757,6 +856,10 @@ function bind_events() {
         } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'm' || e.key === 'M')) {
             e.preventDefault();
             toggle_union();
+        } else if (e.altKey && !e.ctrlKey && !e.shiftKey && (e.key === 'e' || e.key === 'E')) {
+            // Alt+E opens the browser's edit menu on Windows; keep it for export.
+            e.preventDefault();
+            export_hits();
         } else if (e.altKey && e.key === 'ArrowLeft') {
             e.preventDefault();
             go_history(-1);
@@ -800,6 +903,10 @@ function bind_events() {
         set_order(!state.desc);
     });
 
+    els.regexBtn.addEventListener('click', function () {
+        toggle_regex();
+    });
+
     // Keep the caret in the search box when the window regains focus.
     window.addEventListener('focus', function () {
         if (!document.activeElement || document.activeElement === document.body) {
@@ -838,6 +945,13 @@ function update_status() {
     if (!d) return;
     state.total = d.count;
     var text = d.count + ' 词条 · ' + d.name;
+    if (state.query) {
+        if (state.hitError) {
+            text += state.regex ? ' · 正则表达式有误' : ' · 查词失败';
+        } else if (state.hits !== null) {
+            text += ' · 命中' + state.hits + '条';
+        }
+    }
     if (state.dicts.length > 1) {
         text += ' (' + (state.dict + 1) + '/' + state.dicts.length + ')';
     }
@@ -849,6 +963,7 @@ function update_status() {
     }
     if (state.browse) text += ' · 浏览模式';
     els.status.textContent = text;
+    els.status.title = state.hitError || '';
 }
 
 function render_dict_button() {
@@ -900,6 +1015,7 @@ function switch_dict(id, keepEntry) {
     els.query.value = s.query;
     clear_list();
     state.base = s.base;
+    request_count();
     els.status.textContent = '正在读取索引…';
     load_at(s.base, function (ok) {
         update_status();
@@ -1089,6 +1205,7 @@ window.addEventListener('DOMContentLoaded', function () {
     els.entry = document.getElementById('entry');
     els.splitter = document.getElementById('splitter');
     els.sortBtn = document.getElementById('sort-btn');
+    els.regexBtn = document.getElementById('regex-btn');
     els.dictRow = document.getElementById('dict-row');
     els.dictBtn = document.getElementById('dict-btn');
     els.dictPop = document.getElementById('dict-pop');
@@ -1099,12 +1216,14 @@ window.addEventListener('DOMContentLoaded', function () {
     set_width(savedWidth > 0 ? savedWidth : DEFAULT_WIDTH, false);
 
     state.desc = localStorage.getItem('preview.desc') === '1';
+    state.regex = localStorage.getItem('preview.regex') === '1';
     state.browse = localStorage.getItem('preview.browse') === '1';
     state.union = localStorage.getItem('preview.union') === '1';
     state.listDict = state.union ? -1 : state.dict;
     state.loadGen = -1;
     els.sortBtn.textContent = state.desc ? '↓' : '↑';
     els.sortBtn.title = state.desc ? '当前倒序，点击切正序' : '当前正序，点击切倒序';
+    render_regex_button();
 
     bind_events();
     bind_splitter();

@@ -23,6 +23,7 @@ encoding_rs = "0.8"
 percent-encoding = "2"
 memmap2 = "0.9"
 notify = "6"
+regex = "1"
 
 [profile.release]
 opt-level = "s"
