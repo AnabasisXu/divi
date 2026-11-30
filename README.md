@@ -174,7 +174,36 @@ export PREV_AI_KEY=sk-...
 export PREV_AI_REASONING=none   # 不关思考会只输出 reasoning_content，正文为空
 ```
 
-对话记录保存在浏览器 `localStorage` 的 `preview.aiHistory`，最多保留最近 8 条消息，刷新后恢复。右侧面板的“新对话”按钮、或 `Alt+Shift+A`，会清空记录和引用。
+对话记录保存在浏览器 `localStorage` 的 `prev.chat.log.v1`：最近 30 个会话（每个最多 40 条消息）加最近 100 条输入。刷新后自动打开最近用过的会话；面板「历史」列全部会话，点一条即可回到那轮对话。输入框按 `↑` 取上一条输入、`↓` 回退，输入的草稿会保留。右侧面板的「新对话」按钮或 `Alt+Shift+A` 只开新会话，不删历史。
+
+AI 查释义走 `search_glosses`，每本词典第一次调用时建一张「字 → k_id」倒排索引。索引只覆盖「解释」段（跳过出处、示例、语法、外文），实测 8.4 万词条约 3 秒、182 万 postings；没有小标题的词典退回整条正文。之后全本检索，不受扫描上限影响。索引超过 2400 万 postings 的词典退回有界扫描并在结果里标记。命中先按「词头含查询字」排序，再按正文长度。
+
+`search_glosses` 还接受 `also` 数组，要求多个词同时出现在同一释义里，例如 `text=穷`、`also=[说话]`，一次求出交集，省掉两轮搜索后模型自己比对。
+
+`PREV_AI_TIMEOUT` 设单轮 provider 超时秒数，默认 120，范围 5 到 600。连接类错误自动重试一次，超时不重试。每次调用追加一行日志到 `%APPDATA%\prev\divi-work.log`（POSIX 是 `$XDG_STATE_HOME/prev/divi-work.log`），可用 `PREV_AI_LOG` 指定路径：
+
+```
+ts=1796044586 chat round=1 choice=required calls=1 ms=2111
+ts=1796044586 tool name=search_glosses status=ok ms=16 args={"text":"qqzzxx"} summary=释义含 qqzzxx：0 条
+ts=1796044586 round n=1 executed=1 searched=true hit=false retry=true
+ts=1796044587 chat round=2 choice=auto calls=0 ms=1533
+ts=1796044569 stream ms=25416 model=DeepSeek-V4-Flash ok deltas=164
+ts=1796044569 done rounds=1 tools=2 ms=50884
+```
+
+带工具的回答最多两轮检索。第一轮强制调用工具；全部落空时补一轮，并把死词写进提示，要求换词；再落空就直接作答。跨轮上下文里，客户端会把上一轮的工具摘要附在 assistant 消息后面，模型能看到哪些词已经试过。
+
+每行一个事件：`chat` 是工具轮，`tool` 是一次工具调用，`round` 记录是否触发重试，`stream` 是最终回答，`done` 是收尾。搜索全部落空时，循环会再做一轮 `choice=auto`，让模型换词重试；命中则不重试。
+
+## 反查词典
+
+`反查成语典` 这类词典的条目按概念列成语。把它和主词典一起启动：
+
+```sh
+prev main.mdx "00 反查/反查成语典/反查成语典.mdx" --ai-config divi-work.env
+```
+
+模型用 `lookup_concept` 查它：`concept=贫穷`、`also=文学`，先按原词取条目求交，为空时再按「共享一个字的关键词」扩展，返回成语名和一句释义。实测「贫穷 ∩ 文学」得到 17 条，含 `穷而后工`。词典 id 按路径排序，`00 反查` 在前，通常是 0。
 
 公开部署时建议在反向代理加鉴权。Caddy 示例（密码用 `caddy hash-password --plaintext '<password>'` 生成）：
 

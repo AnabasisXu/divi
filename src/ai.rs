@@ -8,15 +8,45 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Answer budget for both rounds. The final answer is prose, not a word list.
 const MAX_ANSWER_TOKENS: u64 = 900;
-const TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default ceiling for one provider round. Free gateways show a long tail: a
+/// 6-call sample had 1.0 s to 18.7 s, so 15 s cut real answers.
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MIN_TIMEOUT_SECS: u64 = 5;
+const MAX_TIMEOUT_SECS: u64 = 600;
+
+/// One provider round, from `PREV_AI_TIMEOUT` (seconds) with a 60 s default.
+fn request_timeout() -> Duration {
+    timeout_from(std::env::var("PREV_AI_TIMEOUT").ok().as_deref())
+}
+
+fn timeout_from(raw: Option<&str>) -> Duration {
+    let secs = raw
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+/// The handler waits this long for the chat task's first message. Two attempts
+/// plus slack, so the task's own timeout decides, not this wrapper.
+pub(crate) fn first_msg_wait() -> Duration {
+    request_timeout() * 2 + Duration::from_secs(10)
+}
+
+/// Only a transport failure is worth one retry. A timeout already burned the
+/// full budget, and retrying it doubles a stall the user is watching; a status
+/// code or a malformed reply will not change on a second try.
+fn retryable(error: &AiError) -> bool {
+    matches!(error, AiError::Transport(_))
+}
 
 /// Provider endpoint, read from an env-style file and the environment.
 #[derive(Clone)]
@@ -239,19 +269,48 @@ fn post(cfg: &AiConfig, body: &str, accept: &str, timeout: Duration) -> Result<u
 
 /// One non-streaming call. Returns the assistant text and any tool calls.
 pub(crate) fn chat(cfg: &AiConfig, messages: &[Value], tools: &Value) -> Result<Reply, AiError> {
-    chat_with_timeout(cfg, messages, tools, TIMEOUT)
+    chat_mode(cfg, messages, tools, "required")
+}
+
+/// One non-streaming round with an explicit `tool_choice`: "required" for the
+/// first round, "auto" when the model may retry a search with other words.
+pub(crate) fn chat_mode(
+    cfg: &AiConfig,
+    messages: &[Value],
+    tools: &Value,
+    tool_choice: &str,
+) -> Result<Reply, AiError> {
+    chat_with_timeout(cfg, messages, tools, tool_choice, request_timeout())
 }
 
 fn chat_with_timeout(
     cfg: &AiConfig,
     messages: &[Value],
     tools: &Value,
+    tool_choice: &str,
     timeout: Duration,
 ) -> Result<Reply, AiError> {
-    let body = request_body(cfg, messages, tools, "required", false);
-    let raw = post(cfg, &body, "application/json", timeout)?
-        .read_to_string()
-        .map_err(classify)?;
+    let body = request_body(cfg, messages, tools, tool_choice, false);
+    let mut attempt = 0;
+    let raw = loop {
+        let started = Instant::now();
+        match post(cfg, &body, "application/json", timeout)
+            .and_then(|mut body| body.read_to_string().map_err(classify))
+        {
+            Ok(raw) => {
+                log_provider("chat", started.elapsed(), cfg, Ok(0));
+                break raw;
+            }
+            Err(error) if attempt == 0 && retryable(&error) => {
+                log_provider("chat-retry", started.elapsed(), cfg, Err(&error));
+                attempt += 1;
+            }
+            Err(error) => {
+                log_provider("chat", started.elapsed(), cfg, Err(&error));
+                return Err(error);
+            }
+        }
+    };
     let value: Value = serde_json::from_str(&raw)
         .map_err(|e| AiError::Parse(format!("reply is not JSON: {e}")))?;
     let message = value
@@ -294,6 +353,13 @@ fn chat_with_timeout(
             });
         }
     }
+    // A model that ignores tool_choice can serialize the call as DSML text.
+    // Both bar widths have been seen; never forward that as an answer.
+    if content.contains("DSML") {
+        return Err(AiError::Parse(
+            "provider emitted tool markup in the answer".to_string(),
+        ));
+    }
     if content.is_empty() && tool_calls.is_empty() {
         return Err(AiError::Parse("reply has neither text nor tool calls".to_string()));
     }
@@ -311,7 +377,7 @@ pub(crate) fn chat_stream(
     tools: &Value,
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<(), AiError> {
-    chat_stream_with_timeout(cfg, messages, tools, TIMEOUT, on_delta)
+    chat_stream_with_timeout(cfg, messages, tools, request_timeout(), on_delta)
 }
 
 fn chat_stream_with_timeout(
@@ -322,7 +388,39 @@ fn chat_stream_with_timeout(
     on_delta: &mut dyn FnMut(&str),
 ) -> Result<(), AiError> {
     let body = request_body(cfg, messages, tools, "none", true);
-    let response = post(cfg, &body, "text/event-stream", timeout)?;
+    let mut attempt = 0;
+    loop {
+        let started = Instant::now();
+        let mut emitted = 0usize;
+        let mut counting = |text: &str| {
+            emitted += 1;
+            on_delta(text);
+        };
+        match stream_once(cfg, &body, timeout, &mut counting) {
+            Ok(count) => {
+                log_provider("stream", started.elapsed(), cfg, Ok(count));
+                return Ok(());
+            }
+            // A retry is only safe before any text reached the reader.
+            Err(error) if attempt == 0 && emitted == 0 && retryable(&error) => {
+                log_provider("stream-retry", started.elapsed(), cfg, Err(&error));
+                attempt += 1;
+            }
+            Err(error) => {
+                log_provider("stream", started.elapsed(), cfg, Err(&error));
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn stream_once(
+    cfg: &AiConfig,
+    body: &str,
+    timeout: Duration,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<usize, AiError> {
+    let response = post(cfg, body, "text/event-stream", timeout)?;
     let mut reader = BufReader::new(response.into_reader());
     let mut line = Vec::new();
     let mut count = 0usize;
@@ -361,7 +459,7 @@ fn chat_stream_with_timeout(
         }
         // A model that ignores tool_choice can serialize a call as DSML text.
         // That is not an answer; surface it as an error instead of rendering it.
-        if delta.contains("｜｜DSML｜｜") {
+        if delta.to_lowercase().contains("dsml") {
             return Err(AiError::Parse(
                 "provider emitted tool markup in the answer".to_string(),
             ));
@@ -373,7 +471,71 @@ fn chat_stream_with_timeout(
     if count == 0 {
         return Err(AiError::Parse("provider stream had no content".to_string()));
     }
-    Ok(())
+    Ok(count)
+}
+
+/// Append one timestamped line to the provider log. Used by the chat loop for
+/// rounds and tool calls, so one question leaves a readable trace.
+pub(crate) fn log_line(message: &str) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    append_log(&format!("ts={ts} {message}\n"));
+}
+
+/// Append one line per provider round. A failure here never affects the chat.
+fn log_provider(phase: &str, elapsed: Duration, cfg: &AiConfig, outcome: Result<usize, &AiError>) {
+    let status = match outcome {
+        Ok(count) if count == 0 => "ok".to_string(),
+        Ok(count) => format!("ok deltas={count}"),
+        Err(AiError::Timeout) => "timeout".to_string(),
+        Err(AiError::Status(code)) => format!("status={code}"),
+        Err(AiError::Transport(detail)) => format!("transport={detail}"),
+        Err(AiError::Parse(detail)) => format!("parse={detail}"),
+        Err(AiError::NotConfigured) => "not-configured".to_string(),
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let line = format!(
+        "ts={ts} {phase} ms={} model={} {status}\n",
+        elapsed.as_millis(),
+        cfg.model
+    );
+    append_log(&line);
+}
+
+fn log_path() -> Option<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("PREV_AI_LOG") {
+        let path = path.trim();
+        if !path.is_empty() {
+            return Some(std::path::PathBuf::from(path));
+        }
+    }
+    let base = std::env::var("APPDATA")
+        .map(std::path::PathBuf::from)
+        .ok()
+        .or_else(|| std::env::var("XDG_STATE_HOME").map(std::path::PathBuf::from).ok())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|home| std::path::PathBuf::from(home).join(".local").join("state"))
+        })?;
+    Some(base.join("prev").join("divi-work.log"))
+}
+
+fn append_log(line: &str) {
+    let Some(path) = log_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
 }
 
 fn classify(err: ureq::Error) -> AiError {
@@ -401,6 +563,8 @@ fn classify_io(err: io::Error) -> AiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Short budget for the stub server so a hung test fails fast.
+    const TIMEOUT: Duration = Duration::from_secs(2);
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex as StdMutex};
@@ -496,6 +660,24 @@ mod tests {
     }
 
     #[test]
+    fn timeout_env_is_clamped() {
+        assert_eq!(timeout_from(None), Duration::from_secs(DEFAULT_TIMEOUT_SECS));
+        assert_eq!(timeout_from(Some("120")), Duration::from_secs(120));
+        assert_eq!(timeout_from(Some(" 8 ")), Duration::from_secs(8));
+        assert_eq!(timeout_from(Some("1")), Duration::from_secs(MIN_TIMEOUT_SECS));
+        assert_eq!(timeout_from(Some("9999")), Duration::from_secs(MAX_TIMEOUT_SECS));
+        assert_eq!(timeout_from(Some("soon")), Duration::from_secs(DEFAULT_TIMEOUT_SECS));
+    }
+
+    #[test]
+    fn only_transport_failures_are_retried() {
+        assert!(!retryable(&AiError::Timeout));
+        assert!(retryable(&AiError::Transport("reset".to_string())));
+        assert!(!retryable(&AiError::Status(429)));
+        assert!(!retryable(&AiError::Parse("bad json".to_string())));
+    }
+
+    #[test]
     fn parses_tool_calls_and_text() {
         let reply = json!({"choices": [{"message": {
             "content": "",
@@ -507,7 +689,7 @@ mod tests {
             ],
         }}]});
         let (url, seen, server) = capture_stub(vec![reply.to_string().into_bytes()]);
-        let got = chat_with_timeout(&cfg(&url), &[], &json!([]), TIMEOUT).unwrap();
+        let got = chat_with_timeout(&cfg(&url), &[], &json!([]), "required", TIMEOUT).unwrap();
         server.join().unwrap();
         assert_eq!(got.content, "");
         assert_eq!(got.tool_calls.len(), 2);
@@ -554,7 +736,7 @@ mod tests {
         config.reasoning = Some("none".to_string());
         let tools = json!([{"type": "function", "function": {"name": "list_dictionaries"}}]);
         let messages = vec![json!({"role": "user", "content": "hi"})];
-        chat_with_timeout(&config, &messages, &tools, TIMEOUT).unwrap();
+        chat_with_timeout(&config, &messages, &tools, "required", TIMEOUT).unwrap();
         server.join().unwrap();
         let body: Value = serde_json::from_str(&seen.lock().unwrap()[0]).unwrap();
         assert_eq!(body["stream"], false);
@@ -621,7 +803,7 @@ mod tests {
     #[test]
     fn classifies_provider_status() {
         let (url, server) = stub("500 Internal Server Error", vec![], Duration::ZERO);
-        let error = chat_with_timeout(&cfg(&url), &[], &json!([]), TIMEOUT).unwrap_err();
+        let error = chat_with_timeout(&cfg(&url), &[], &json!([]), "required", TIMEOUT).unwrap_err();
         server.join().unwrap();
         assert!(matches!(error, AiError::Status(500)), "{error:?}");
     }
@@ -644,7 +826,7 @@ mod tests {
         });
         let url = format!("http://{addr}/v1/chat/completions");
         let started = Instant::now();
-        let error = chat_with_timeout(&cfg(&url), &[], &json!([]), Duration::from_millis(200))
+        let error = chat_with_timeout(&cfg(&url), &[], &json!([]), "required", Duration::from_millis(200))
             .unwrap_err();
         assert!(matches!(error, AiError::Timeout), "{error:?}");
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -655,7 +837,7 @@ mod tests {
     fn rejects_empty_reply() {
         let reply = json!({"choices": [{"message": {"content": ""}}]});
         let (url, _seen, server) = capture_stub(vec![reply.to_string().into_bytes()]);
-        let error = chat_with_timeout(&cfg(&url), &[], &json!([]), TIMEOUT).unwrap_err();
+        let error = chat_with_timeout(&cfg(&url), &[], &json!([]), "required", TIMEOUT).unwrap_err();
         server.join().unwrap();
         assert!(matches!(error, AiError::Parse(_)), "{error:?}");
     }

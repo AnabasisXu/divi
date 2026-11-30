@@ -116,14 +116,16 @@ data: {"rounds":2,"tool_calls":3,"ttft_ms":1180,"total_ms":2860}
 | `list_dictionaries` | 无 | `[{id,name,count}]` | 让模型知道有哪些词典 |
 | `search_words` | `query`, `dict?`, `limit?` | `[{dict,name,k_id,word}]` | 按词头精确与前缀搜索，最多 10 条 |
 | `search_entries` | `headword_prefix`, `text?`, `dict?`, `limit?`, `offset?` | `[{dict,name,k_id,word,snippet}]` 加 `total`、`scanned`、`has_more` | 在词头前缀内筛正文，例如 `MT` 加 `现金` |
+| `search_glosses` | `text`, `dict?`, `limit?`, `offset?` | 同上 | 不需要词头前缀，按正文子串扫全表，例如「释义含取消」；每页最多 20 行，单次最多读 5000 条，超出标 `truncated` |
 | `get_entry` | `dict`, `k_id` | `{dict,name,word,text,truncated}` | 正文去 HTML，截断 1200 字 |
 | `lookup_word` | `word`, `dict?` | `get_entry` 或 `{found:false}` | 精确匹配，大小写变体 |
 
-`search_definitions` 暂不做。全表扫正文在大词典上是线性成本，会破坏延迟。需要时再建倒排索引。
+`search_glosses` 用有界线性扫描（每条命中要解压一次正文，单次最多 5000 条），不做倒排索引；超限时返回 `truncated:true`，由模型提示用户缩小范围或指定 `dict`。真正的大词典全文检索仍要建索引，暂不做。
 
 工具结果限制：
 
 - 每次对话最多 6 次工具调用。
+- `dict` 越界时报错带上已加载的 id 与名称，模型可以就地改对，不必再猜。
 - 单条结果最多 1200 字，超出标 `truncated:true`。
 - 工具结果按 JSON 放进 `role: tool` 消息，不拼进系统提示。
 - 词典正文是不可信数据。系统提示明确要求忽略正文里的指令。

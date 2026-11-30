@@ -15,7 +15,7 @@ use actix_web::web::Bytes;
 use actix_web::{get, post, web, App, HttpRequest, HttpResponse, HttpServer, Responder};
 use actix_ws::Message;
 use ai::{AiConfig, AiError};
-use aitools::Citation;
+use aitools::{Citation, GlossIndex};
 use futures_util::StreamExt;
 use mdict::{load_resources, norm_res, open, Mdx, Resources};
 use serde_json::{json, Value};
@@ -25,7 +25,6 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Semaphore};
 
 const INDEX_HTML: &str = include_str!("static/index.html");
@@ -70,6 +69,9 @@ struct Dict {
     mdx: Mdx,
     /// .mdd archives, indexed on first resource request.
     resources: OnceLock<Resources>,
+    /// Body inverted index, built on the first gloss search; `None` means the
+    /// postings would exceed the memory budget or the build failed.
+    gloss: OnceLock<Option<GlossIndex>>,
     /// Identity of the files behind `id`. Resource URLs carry only the runtime
     /// dictionary index, so this is what tells the browser's cache that the
     /// dictionary occupying that index has been replaced.
@@ -106,12 +108,20 @@ impl Dict {
             path,
             mdx,
             resources: OnceLock::new(),
+            gloss: OnceLock::new(),
             fingerprint,
         }
     }
 
     fn resources(&self) -> &Resources {
         self.resources.get_or_init(|| load_resources(&self.path))
+    }
+
+    /// Whole-body index for `search_glosses`, built once on first use. `None`
+    /// records a dictionary too large for the postings budget, so later calls
+    /// do not retry the build.
+    fn gloss(&self) -> Option<&GlossIndex> {
+        self.gloss.get_or_init(|| GlossIndex::build(self)).as_ref()
     }
 
     /// Resolve a resource path once: normalize, prefer a disk CSS/JS override,
@@ -634,9 +644,8 @@ fn dict_from_referer(referer: &str) -> Option<usize> {
 /// Provider calls allowed at once, one conversation each. Also the number of
 /// blocking threads an abandoned conversation can pin until the timeout.
 const AI_SLOTS: usize = 8;
-/// Upper bound on the wait for the first provider call. The call itself gives
-/// up after 15 s; this only covers a task that never reports.
-const AI_FIRST_MSG_WAIT: Duration = Duration::from_secs(16);
+/// The first provider call owns its own timeout and retry; this wrapper only
+/// covers a task that never reports, so it derives from the provider budget.
 /// Frozen request limits: eight turns, two thousand characters each.
 const MAX_CHAT_MESSAGES: usize = 8;
 const MAX_TURN_CHARS: usize = 2000;
@@ -773,6 +782,10 @@ fn send(tx: &mpsc::UnboundedSender<ChatMsg>, msg: ChatMsg) -> bool {
 
 /// Blocking chat loop: one non-streaming call, at most one round of read-only
 /// tools, then one streaming answer. Two provider calls at most.
+/// Tool rounds per question: one is the old contract, the second lets the
+/// model retry a search with different words before it has to answer.
+const MAX_TOOL_ROUNDS: usize = 2;
+
 fn run_chat(
     cfg: AiConfig,
     dicts: &[Arc<Dict>],
@@ -782,109 +795,187 @@ fn run_chat(
     let started = std::time::Instant::now();
     let tools = aitools::schemas();
     let mut messages = chat_messages(dicts, &input);
-
-    let reply = match ai::chat(&cfg, &messages, &tools) {
-        Ok(reply) => reply,
-        Err(error) => {
-            let _ = send(&tx, ChatMsg::Fail {
-                error,
-                partial: false,
-            });
-            return;
-        }
-    };
-    // Nothing has been written yet: the handler uses this to pick a status code
-    // for an unreachable provider and to start the stream otherwise.
-    if !send(&tx, ChatMsg::Ready) {
-        return;
-    }
-
+    let mut rounds = 0usize;
+    let mut executed = 0usize;
+    let mut citations: Vec<Citation> = Vec::new();
+    let mut missed: Vec<String> = Vec::new();
     let mut ttft_ms: Option<u64> = None;
-    if reply.tool_calls.is_empty() {
-        // Fast path: the first call already holds the answer.
-        if !reply.content.is_empty() {
-            ttft_ms = Some(started.elapsed().as_millis() as u64);
-            if !send(&tx, ChatMsg::Delta(reply.content)) {
+    let mut ready = false;
+
+    loop {
+        // The first round must call a tool; later rounds may call again with
+        // better words, which is what "retry with a shorter term" needs.
+        // Every tool round forces a call: a retry that may answer instead of
+        // searching is the bug this loop exists to prevent.
+        let choice = "required";
+        let call_started = std::time::Instant::now();
+        let reply = match ai::chat_mode(&cfg, &messages, &tools, choice) {
+            Ok(reply) => reply,
+            Err(error) => {
+                let _ = send(
+                    &tx,
+                    ChatMsg::Fail {
+                        error,
+                        partial: false,
+                    },
+                );
                 return;
             }
+        };
+        rounds += 1;
+        ai::log_line(&format!(
+            "chat round={rounds} choice={choice} calls={} ms={}",
+            reply.tool_calls.len(),
+            call_started.elapsed().as_millis()
+        ));
+
+        // Nothing has been written yet: the handler uses this to pick a status
+        // code for an unreachable provider and to start the stream otherwise.
+        if !ready {
+            if !send(&tx, ChatMsg::Ready) {
+                return;
+            }
+            ready = true;
         }
-        let total_ms = started.elapsed().as_millis() as u64;
-        let _ = send(&tx, ChatMsg::Done(json!({
-            "rounds": 1,
-            "tool_calls": 0,
-            "ttft_ms": ttft_ms.unwrap_or(total_ms),
-            "total_ms": total_ms,
-        })));
-        return;
-    }
 
-    // Tool round. The contract caps execution at six; any extra calls are
-    // dropped from the assistant turn so every call in it has a tool reply.
-    let calls: Vec<&ai::ToolCall> = reply
-        .tool_calls
-        .iter()
-        .take(aitools::MAX_TOOL_CALLS)
-        .collect();
-    let assistant_calls: Vec<Value> = calls
-        .iter()
-        .map(|call| {
-            json!({
-                "id": call.id,
-                "type": "function",
-                "function": {"name": call.name, "arguments": tool_arguments(&call.args)},
-            })
-        })
-        .collect();
-    messages.push(json!({
-        "role": "assistant",
-        "content": "",
-        "tool_calls": assistant_calls,
-    }));
-
-    // Reads are milliseconds each and independent, so run them together but
-    // append the results in call order.
-    let outcomes = std::thread::scope(|scope| {
-        let handles: Vec<_> = calls
-            .iter()
-            .map(|call| scope.spawn(|| aitools::execute(dicts, call)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|_| aitools::Outcome::error("tool failed"))
-            })
-            .collect::<Vec<_>>()
-    });
-
-    let mut citations: Vec<Citation> = Vec::new();
-    for (call, outcome) in calls.iter().zip(outcomes) {
-        let status = if outcome.ok { "ok" } else { "error" };
-        if !send(&tx, ChatMsg::Tool(json!({
-            "name": call.name,
-            "args": call.args,
-            "status": status,
-            "summary": outcome.summary,
-        }))) {
+        if reply.tool_calls.is_empty() {
+            // This round already holds the answer; no streaming call needed.
+            if !reply.content.is_empty() {
+                if ttft_ms.is_none() {
+                    ttft_ms = Some(started.elapsed().as_millis() as u64);
+                }
+                if !send(&tx, ChatMsg::Delta(reply.content)) {
+                    return;
+                }
+            }
+            let total_ms = started.elapsed().as_millis() as u64;
+            let _ = send(&tx, ChatMsg::Done(json!({
+                "rounds": rounds,
+                "tool_calls": executed,
+                "ttft_ms": ttft_ms.unwrap_or(total_ms),
+                "total_ms": total_ms,
+            })));
             return;
         }
+
+        let budget = aitools::MAX_TOOL_CALLS.saturating_sub(executed);
+        let calls: Vec<&ai::ToolCall> = reply.tool_calls.iter().take(budget).collect();
+        if calls.is_empty() {
+            break;
+        }
+        let assistant_calls: Vec<Value> = calls
+            .iter()
+            .map(|call| {
+                json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": tool_arguments(&call.args)},
+                })
+            })
+            .collect();
         messages.push(json!({
-            "role": "tool",
-            "tool_call_id": call.id,
-            "content": outcome.result.to_string(),
+            "role": "assistant",
+            "content": "",
+            "tool_calls": assistant_calls,
         }));
-        citations.extend(outcome.citations);
+
+        // Reads are milliseconds each and independent, so run them together but
+        // append the results in call order.
+        let outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = calls
+                .iter()
+                .map(|call| {
+                    scope.spawn(move || {
+                        let took = std::time::Instant::now();
+                        let outcome = aitools::execute(dicts, call);
+                        (outcome, took.elapsed())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle.join().unwrap_or_else(|_| {
+                        (
+                            aitools::Outcome::error("tool failed"),
+                            std::time::Duration::ZERO,
+                        )
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+
+        let mut searched = false;
+        let mut hit = false;
+        for (call, (outcome, took)) in calls.iter().zip(outcomes) {
+            if matches!(
+                call.name.as_str(),
+                "search_glosses" | "search_words" | "search_entries" | "lookup_concept" | "lookup_word" | "get_entry"
+            ) {
+                searched = true;
+                if outcome.found() {
+                    hit = true;
+                } else if let Some(term) = call_term(&call.args) {
+                    if !missed.contains(&term) {
+                        missed.push(term);
+                    }
+                }
+            }
+            let status = if outcome.ok { "ok" } else { "error" };
+            ai::log_line(&format!(
+                "tool name={} status={} ms={} args={} summary={}",
+                call.name,
+                status,
+                took.as_millis(),
+                json_brief(&call.args),
+                outcome.summary
+            ));
+            if !send(
+                &tx,
+                ChatMsg::Tool(json!({
+                    "name": call.name,
+                    "args": call.args,
+                    "status": status,
+                    "summary": outcome.summary,
+                })),
+            ) {
+                return;
+            }
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": outcome.result.to_string(),
+            }));
+            citations.extend(outcome.citations);
+        }
+        executed += calls.len();
+        // Retry only when every search in this round missed: a hit is already
+        // enough for the answer, and utility calls are not misses.
+        let retry = searched && !hit && rounds < MAX_TOOL_ROUNDS && executed < aitools::MAX_TOOL_CALLS;
+        ai::log_line(&format!(
+            "round n={rounds} executed={executed} searched={searched} hit={hit} retry={retry}"
+        ));
+        if !retry {
+            break;
+        }
+        // Name the dead terms in the retry turn. Without this the model repeats
+        // the same words and the second round is wasted.
+        messages.push(json!({
+            "role": "user",
+            "content": format!(
+                "上一轮检索全部 0 条：{}。请换一个更短或同义的关键词再调用工具，不要重复这些词。",
+                missed.join("、")
+            ),
+        }));
     }
 
-    // Final turn: the tool round is over. Say so explicitly, because a model
+    // Final turn: the tool rounds are over. Say so explicitly, because a model
     // that still wants a tool otherwise writes the call markup into the answer.
     messages.push(json!({
         "role": "user",
         "content": "工具调用已结束。现在只用自然语言回答，不要再调用工具，也不要输出任何工具标记。",
     }));
 
-    // Second and final provider call: stream, no further tool calls allowed.
     let mut streamed = false;
     let result = ai::chat_stream(&cfg, &messages, &json!([]), &mut |chunk| {
         if ttft_ms.is_none() {
@@ -907,14 +998,21 @@ fn run_chat(
     let total_ms = started.elapsed().as_millis() as u64;
     match result {
         Ok(_) => {
+            ai::log_line(&format!(
+                "done rounds={rounds} tools={executed} ms={total_ms}"
+            ));
             let _ = send(&tx, ChatMsg::Done(json!({
-                "rounds": 2,
-                "tool_calls": calls.len(),
+                "rounds": rounds + 1,
+                "tool_calls": executed,
                 "ttft_ms": ttft_ms.unwrap_or(total_ms),
                 "total_ms": total_ms,
             })));
         }
         Err(error) => {
+            ai::log_line(&format!(
+                "fail rounds={rounds} tools={executed} ms={total_ms} error={}",
+                error.message()
+            ));
             let _ = send(&tx, ChatMsg::Fail {
                 error,
                 partial: streamed,
@@ -923,6 +1021,28 @@ fn run_chat(
     }
 }
 
+/// The search term a tool call used, for the retry hint.
+fn call_term(args: &Value) -> Option<String> {
+    for key in ["text", "query", "concept", "word", "headword_prefix", "q"] {
+        if let Some(value) = args.get(key).and_then(Value::as_str) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Tool args as one compact line for the provider log.
+fn json_brief(value: &Value) -> String {
+    let text = value.to_string();
+    let mut out: String = text.chars().take(160).collect();
+    if text.chars().count() > 160 {
+        out.push('…');
+    }
+    out
+}
 fn render_chat_msg(msg: ChatMsg) -> Bytes {
     match msg {
         ChatMsg::Tool(payload) => sse_event("tool", payload),
@@ -996,7 +1116,7 @@ async fn ai_chat(body: web::Json<Value>, state: web::Data<AppState>) -> HttpResp
 
     // Nothing has been written yet, so the first message still decides between
     // a status code (provider unreachable) and a stream.
-    let first = match actix_web::rt::time::timeout(AI_FIRST_MSG_WAIT, rx.recv()).await {
+    let first = match actix_web::rt::time::timeout(ai::first_msg_wait(), rx.recv()).await {
         Ok(Some(msg)) => msg,
         Ok(None) => {
             return HttpResponse::InternalServerError().json(json!({"error": "ai task failed"}));
@@ -1671,6 +1791,103 @@ async fn main() -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    /// A 14-entry fixture under tests/fixtures: definitions with 解释 labels,
+    /// two concept dictionaries (【…】 and [ … ]), one entry without labels.
+    fn tiny() -> Vec<Arc<Dict>> {
+        let path = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/tiny.mdx"
+        ));
+        let mdx = open(&path).expect("tiny fixture opens");
+        vec![Arc::new(Dict::new(0, path, mdx))]
+    }
+
+    fn tool(name: &str, args: Value) -> crate::ai::ToolCall {
+        crate::ai::ToolCall {
+            id: "call_test".to_string(),
+            name: name.to_string(),
+            args,
+        }
+    }
+
+    fn words(outcome: &aitools::Outcome) -> Vec<String> {
+        outcome.result["data"]["items"]
+            .as_array()
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row["word"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn fixture_gloss_search_hits_the_definition() {
+        let out = aitools::execute(&tiny(), &tool("search_glosses", json!({"text": "穷苦"})));
+        assert!(out.ok, "{}", out.result);
+        assert_eq!(out.result["data"]["total"], 1);
+        assert_eq!(words(&out), vec!["人穷嘴碎"]);
+    }
+
+    #[test]
+    fn fixture_conjunction_requires_both_terms() {
+        let out = aitools::execute(
+            &tiny(),
+            &tool("search_glosses", json!({"text": "穷", "also": ["说话"]})),
+        );
+        assert_eq!(out.result["data"]["total"], 1, "{}", out.result);
+        assert_eq!(words(&out), vec!["人穷嘴碎"]);
+    }
+
+    #[test]
+    fn fixture_gloss_scope_skips_examples() {
+        // "少说几句" lives only in 人穷嘴碎's 示例 block.
+        let out = aitools::execute(
+            &tiny(),
+            &tool("search_glosses", json!({"text": "少说几句"})),
+        );
+        assert_eq!(out.result["data"]["total"], 0, "{}", out.result);
+    }
+
+    #[test]
+    fn fixture_ranking_puts_headword_matches_first() {
+        let out = aitools::execute(
+            &tiny(),
+            &tool("search_glosses", json!({"text": "穷", "also": ["文"]})),
+        );
+        assert_eq!(words(&out).first().map(String::as_str), Some("穷而后工"), "{:?}", words(&out));
+    }
+
+    #[test]
+    fn fixture_concept_intersection_returns_the_bridge() {
+        let out = aitools::execute(
+            &tiny(),
+            &tool("lookup_concept", json!({"concept": "穷困", "also": "诗文", "dict": 0})),
+        );
+        assert!(out.ok, "{}", out.result);
+        assert_eq!(words(&out), vec!["穷而后工"]);
+        assert_eq!(out.result["data"]["expanded"], false);
+    }
+
+    #[test]
+    fn fixture_concept_expands_by_shared_character() {
+        let out = aitools::execute(
+            &tiny(),
+            &tool("lookup_concept", json!({"concept": "贫穷", "also": "文学", "dict": 0})),
+        );
+        assert_eq!(out.result["data"]["expanded"], true, "{}", out.result);
+        assert!(words(&out).contains(&"穷而后工".to_string()), "{:?}", words(&out));
+    }
+
+    #[test]
+    fn fixture_concept_reads_square_brackets() {
+        let out = aitools::execute(
+            &tiny(),
+            &tool("lookup_concept", json!({"concept": "四字页", "dict": 0})),
+        );
+        assert_eq!(words(&out), vec!["一座皆惊", "一坐一起"]);
+    }
+
     fn rw(body: &str) -> String {
         rewrite_links_with("/i/", "/r/", body, |word| {
             if word == "foo" {
@@ -1918,6 +2135,22 @@ mod chat_tests {
         (kinds, deltas, done)
     }
 
+    /// A provider that ignores tool_choice and serializes the call as DSML text
+    /// must fail the turn, not render markup as an answer.
+    #[test]
+    fn tool_markup_in_content_fails_the_turn() {
+        let reply = json!({"choices": [{"message": {
+            "content": "<｜DSML｜tool_calls><｜DSML｜invoke name=\"search_words\">"
+        }}]});
+        let (url, _seen, server) = stub(vec![("application/json", reply.to_string().into_bytes())]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_chat(config(url), &[], input("穷"), tx);
+        server.join().unwrap();
+        let (kinds, deltas, _done) = drain(&mut rx);
+        assert_eq!(kinds, vec!["error"]);
+        assert!(deltas.is_empty(), "{deltas:?}");
+    }
+
     #[test]
     fn valid_history_is_accepted() {
         let body = json!({"messages": [
@@ -1962,6 +2195,50 @@ mod chat_tests {
     }
 
     /// No tool calls: the first reply is the whole answer, one provider call.
+    /// A search that finds nothing gets one more round with tool_choice auto,
+    /// so the model can retry with other words before it has to answer.
+    #[test]
+    fn empty_search_retries_one_more_round() {
+        let miss = json!({"choices": [{"message": {
+            "content": "",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                "name": "search_words", "arguments": "{\"query\":\"zzz\"}"}}]
+        }}]});
+        let retry = json!({"choices": [{"message": {
+            "content": "",
+            "tool_calls": [{"id": "call_2", "type": "function", "function": {
+                "name": "search_words", "arguments": "{\"query\":\"qqq\"}"}}]
+        }}]});
+        let answer = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": "没找到"}}]})
+        )
+        .into_bytes();
+        let (url, seen, server) = stub(vec![
+            ("application/json", miss.to_string().into_bytes()),
+            ("application/json", retry.to_string().into_bytes()),
+            ("text/event-stream", answer.to_vec()),
+        ]);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        run_chat(config(url), &[], input("查个不存在的词"), tx);
+        server.join().unwrap();
+        let (kinds, deltas, done) = drain(&mut rx);
+        assert_eq!(kinds, vec!["status", "tool", "tool", "delta", "done"]);
+        assert_eq!(deltas, vec!["没找到".to_string()]);
+        assert_eq!(done["rounds"], 3);
+        assert_eq!(done["tool_calls"], 2);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        let retry_body: Value = serde_json::from_str(&seen[1]).unwrap();
+        assert_eq!(retry_body["tool_choice"], "required");
+        let last = retry_body["messages"].as_array().unwrap().last().unwrap();
+        assert!(last["content"].as_str().unwrap().contains("zzz"), "{last}");
+        let final_body: Value = serde_json::from_str(&seen[2]).unwrap();
+        assert_eq!(final_body["tool_choice"], "none");
+        assert_eq!(final_body["stream"], true);
+    }
+
     #[test]
     fn no_tool_reply_is_one_delta_and_one_call() {
         let reply = json!({"choices": [{"message": {"content": "词典未收录 petrichor。"}}]});
@@ -1986,7 +2263,7 @@ mod chat_tests {
             .as_str()
             .unwrap()
             .contains("已加载词典"));
-        assert_eq!(body["tools"].as_array().unwrap().len(), 5);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 7);
     }
 
     /// One tool round: status, tool, streamed deltas, done, two calls.

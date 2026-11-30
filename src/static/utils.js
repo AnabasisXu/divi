@@ -579,8 +579,16 @@ function set_order(desc) {
 // list; nothing here reads or writes state.query. The server is stateless, so
 // the client owns history: at most AI_HISTORY messages are sent and kept.
 var AI_HISTORY = 8;
-var AI_STORE = 'preview.aiHistory';
+
+// Client-owned chat log: many sessions plus the last inputs, one key.
+var AILOG_KEY = 'prev.chat.log.v1';
+var AI_SESSIONS_MAX = 30;
+var AI_MESSAGES_MAX = 40;
+var AI_INPUTS_MAX = 100;
 var aiSaveTimer = null;
+// ↑/↓ recall: index into log.inputs, -1 while the unsent draft is edited.
+var aiRecall = -1;
+var aiDraft = null;
 var AI_WIDTH_DEFAULT = 380;
 var AI_WIDTH_MIN = 320;
 var AI_WIDTH_MAX = 560;
@@ -793,6 +801,8 @@ function ai_close() {
     state.ai.open = false;
     document.body.classList.remove('ai-open');
     els.aiBtn.setAttribute('aria-expanded', 'false');
+    // The overlay lives inside the panel; hide it so reopening starts on the log.
+    els.aiHistory.hidden = true;
     els.query.focus();
 }
 
@@ -807,50 +817,162 @@ function ai_reset() {
     aiRefs = null;
     els.aiLog.textContent = '';
     els.aiInput.value = '';
-    try { localStorage.removeItem(AI_STORE); } catch (e) { }
+    aiRecall = -1;
+    aiDraft = null;
     ai_autosize();
     ai_set_status('idle');
     ai_render_empty();
 }
 
+// A new chat only detaches the panel from the stored session: the log keeps
+// every past conversation and is the only thing the history list reads.
 function ai_new_chat() {
+    ai_abort();
+    ai_save_now();      // flush the tail of the conversation being left
     ai_reset();
+    var log = ailog_load();
+    log.active = '';
+    ailog_save(log);
     ai_open(true);
 }
 
-// Saved history is a plain subset of the message objects: role, text, tool
-// rows and citations. DOM nodes and the in-flight AbortController never go in.
-function ai_clean_messages() {
-    return state.ai.messages.slice(-AI_HISTORY).map(function (m) {
-        if (m.role === 'user') return { role: 'user', text: m.text || '' };
-        var tools = Array.isArray(m.tools) ? m.tools : [];
-        var cites = Array.isArray(m.citations) ? m.citations : [];
-        return {
-            role: 'assistant',
-            text: m.text || '',
-            tools: tools.map(function (t) {
-                return { name: t.name || '', status: t.status || 'ok', text: t.text || '' };
-            }),
-            citations: cites.map(function (c) {
-                return { dict: c.dict, k_id: c.k_id, word: c.word || '', name: c.name || '' };
-            })
-        };
-    });
+// ---------------------------------------------------------------- chat log
+
+// One message as the log stores it: role, text, tool rows and citations. DOM
+// nodes, AbortControllers and other live state never go in.
+function ai_plain_message(m) {
+    if (m && m.role === 'user') {
+        return { role: 'user', text: typeof m.text === 'string' ? m.text : '' };
+    }
+    var tools = m && Array.isArray(m.tools) ? m.tools : [];
+    var cites = m && Array.isArray(m.citations) ? m.citations : [];
+    return {
+        role: 'assistant',
+        text: m && typeof m.text === 'string' ? m.text : '',
+        tools: tools.map(function (t) {
+            return { name: t.name || '', status: t.status || 'ok', text: t.text || '' };
+        }),
+        citations: cites.map(function (c) {
+            return { dict: c.dict, k_id: c.k_id, word: c.word || '', name: c.name || '' };
+        })
+    };
+}
+
+function ai_log_messages() {
+    return state.ai.messages.slice(-AI_MESSAGES_MAX).map(ai_plain_message);
+}
+
+// Read fresh every time: nothing caches the log, so another tab's write is
+// never silently overwritten by a stale copy.
+function ailog_load() {
+    var log = { v: 1, active: '', sessions: [], inputs: [] };
+    try {
+        var raw = localStorage.getItem(AILOG_KEY);
+        if (!raw) return log;
+        var obj = JSON.parse(raw);
+        if (!obj || typeof obj !== 'object') return log;
+        if (Array.isArray(obj.sessions)) {
+            log.sessions = obj.sessions.filter(function (s) {
+                return s && typeof s.id === 'string' && Array.isArray(s.messages);
+            }).map(function (s) {
+                return {
+                    id: s.id,
+                    at: typeof s.at === 'number' ? s.at : 0,
+                    messages: s.messages.filter(function (m) {
+                        return m && (m.role === 'user' || m.role === 'assistant');
+                    }).slice(-AI_MESSAGES_MAX)
+                };
+            });
+        }
+        if (typeof obj.active === 'string') log.active = obj.active;
+        if (Array.isArray(obj.inputs)) {
+            log.inputs = obj.inputs.filter(function (t) {
+                return typeof t === 'string' && t;
+            });
+        }
+    } catch (e) {
+        return { v: 1, active: '', sessions: [], inputs: [] };
+    }
+    return log;
+}
+
+function ailog_save(log) {
+    try { localStorage.setItem(AILOG_KEY, JSON.stringify(log)); } catch (e) { }
+}
+
+// The session the panel is attached to, created on demand. Read-only callers
+// go through ailog_load so nothing is written behind their back.
+function ailog_session() {
+    var log = ailog_load();
+    var s = null;
+    for (var i = 0; i < log.sessions.length; i++) {
+        if (log.sessions[i].id === log.active) { s = log.sessions[i]; break; }
+    }
+    if (s) return s;
+    s = { id: 'c-' + Date.now(), at: Date.now(), messages: [] };
+    log.sessions.push(s);
+    log.active = s.id;
+    ailog_save(log);
+    return s;
+}
+
+// Mirror the panel into the active session. `at` moves on every write so the
+// most recent conversation is the one restored on reload.
+function ailog_commit() {
+    var log = ailog_load();
+    var s = null;
+    var i;
+    for (i = 0; i < log.sessions.length; i++) {
+        if (log.sessions[i].id === log.active) { s = log.sessions[i]; break; }
+    }
+    var msgs = ai_log_messages();
+    // An empty panel has nothing to flush. Committing anyway would bump `at`
+    // (the beforeunload flush does exactly that) and make a session the panel
+    // never showed look brand new.
+    if (!msgs.length) return;
+    if (!s) {
+        s = { id: 'c-' + Date.now(), at: Date.now(), messages: [] };
+        log.sessions.push(s);
+    }
+    log.active = s.id;
+    s.messages = msgs.slice(-AI_MESSAGES_MAX);
+    s.at = Date.now();
+
+    var last = '';
+    for (i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i].role === 'user') { last = msgs[i].text; break; }
+    }
+    if (last && last.trim() && log.inputs[log.inputs.length - 1] !== last) {
+        log.inputs.push(last);
+    }
+    if (log.inputs.length > AI_INPUTS_MAX) log.inputs = log.inputs.slice(-AI_INPUTS_MAX);
+    if (log.sessions.length > AI_SESSIONS_MAX) {
+        log.sessions.sort(function (a, b) { return a.at - b.at; });
+        log.sessions = log.sessions.slice(-AI_SESSIONS_MAX);
+    }
+    ailog_save(log);
+}
+
+function ailog_title(session) {
+    var msgs = session && Array.isArray(session.messages) ? session.messages : [];
+    for (var i = 0; i < msgs.length; i++) {
+        var m = msgs[i];
+        if (m && m.role === 'user' && typeof m.text === 'string' && m.text.trim()) {
+            return m.text.replace(/\s+/g, ' ').trim().slice(0, 40);
+        }
+    }
+    return '（空对话）';
 }
 
 function ai_save_now() {
     clearTimeout(aiSaveTimer);
-    var messages = ai_clean_messages();
-    try {
-        if (!messages.length) localStorage.removeItem(AI_STORE);
-        else localStorage.setItem(AI_STORE, JSON.stringify(messages));
-    } catch (e) { }
+    ailog_commit();
 }
 
 // Streaming writes one delta at a time; coalesce localStorage writes.
 function ai_save() {
     clearTimeout(aiSaveTimer);
-    aiSaveTimer = setTimeout(ai_save_now, 300);
+    aiSaveTimer = setTimeout(ailog_commit, 300);
 }
 
 function ai_cite_chip(c) {
@@ -910,24 +1032,29 @@ function ai_restore_message(m) {
     els.aiLog.appendChild(el);
 }
 
+// Reopen the most recently used session; an empty log renders the empty state.
 function ai_restore() {
     ai_abort();
     state.ai.messages = [];
     state.ai.citations = [];
     aiRefs = null;
     els.aiLog.textContent = '';
-    var saved = [];
-    try {
-        var raw = localStorage.getItem(AI_STORE);
-        if (raw) saved = JSON.parse(raw);
-    } catch (e) { saved = []; }
-    if (!Array.isArray(saved)) saved = [];
-    saved.slice(-AI_HISTORY).forEach(function (m) {
-        ai_restore_message(m);
-        if (m && (m.role === 'user' || m.role === 'assistant')) {
-            state.ai.messages.push(m);
-        }
-    });
+    aiRecall = -1;
+    aiDraft = null;
+    var log = ailog_load();
+    var s = null;
+    for (var i = 0; i < log.sessions.length; i++) {
+        if (!s || log.sessions[i].at > s.at) s = log.sessions[i];
+    }
+    if (s) {
+        log.active = s.id;
+        s.messages.slice(-AI_MESSAGES_MAX).forEach(function (m) {
+            var copy = ai_plain_message(m);
+            ai_restore_message(copy);
+            state.ai.messages.push(copy);
+        });
+        ailog_save(log);
+    }
     if (!state.ai.messages.length) ai_render_empty();
     ai_set_status('idle');
     ai_scroll(true);
@@ -937,6 +1064,160 @@ function ai_autosize() {
     els.aiInput.style.height = 'auto';
     els.aiInput.style.height =
         Math.min(140, Math.max(54, els.aiInput.scrollHeight + 2)) + 'px';
+}
+
+// ------------------------------------------------------------ chat history
+
+function ai_history_date(at) {
+    var d = new Date(at || 0);
+    function pad(n) { return n < 10 ? '0' + n : String(n); }
+    return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' +
+        pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+
+function ai_history_open() {
+    els.aiHistory.hidden = false;
+    ai_history_render();
+    els.aiHistoryClose.focus();
+}
+
+function ai_history_close() {
+    els.aiHistory.hidden = true;
+    els.aiInput.focus();
+}
+
+// Rebuilt from the log on every open: it is the only source of truth, so a
+// delete or a new turn never leaves a stale row behind.
+function ai_history_render() {
+    var log = ailog_load();
+    var list = els.aiHistoryList;
+    list.textContent = '';
+    var rows = log.sessions.slice().sort(function (a, b) { return b.at - a.at; });
+    if (!rows.length) {
+        var empty = document.createElement('div');
+        empty.className = 'ai-hist-empty';
+        empty.textContent = '还没有对话记录';
+        list.appendChild(empty);
+        return;
+    }
+    rows.forEach(function (s) {
+        var row = document.createElement('div');
+        row.className = 'ai-hist-row';
+        if (s.id === log.active) row.setAttribute('aria-current', 'true');
+        var open = document.createElement('button');
+        open.type = 'button';
+        open.className = 'ai-hist-open';
+        var title = document.createElement('span');
+        title.className = 'ai-hist-title';
+        title.textContent = ailog_title(s);
+        var meta = document.createElement('span');
+        meta.className = 'ai-hist-meta';
+        meta.textContent = ai_history_date(s.at) + ' · ' + s.messages.length + ' 条';
+        open.appendChild(title);
+        open.appendChild(meta);
+        open.addEventListener('click', function () { ai_history_pick(s.id); });
+        var del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'ai-hist-del';
+        del.textContent = '×';
+        del.title = '删除这条对话';
+        del.setAttribute('aria-label', '删除这条对话');
+        del.addEventListener('click', function (e) {
+            e.stopPropagation();
+            ai_history_remove(s.id);
+        });
+        row.appendChild(open);
+        row.appendChild(del);
+        list.appendChild(row);
+    });
+}
+
+function ai_history_pick(id) {
+    clearTimeout(aiSaveTimer);
+    ailog_commit();     // keep the tail of the conversation being left
+    var log = ailog_load();
+    var s = null;
+    for (var i = 0; i < log.sessions.length; i++) {
+        if (log.sessions[i].id === id) { s = log.sessions[i]; break; }
+    }
+    if (!s) {
+        ai_history_render();
+        return;
+    }
+    ai_abort();
+    state.ai.messages = [];
+    state.ai.citations = [];
+    aiRefs = null;
+    els.aiLog.textContent = '';
+    els.aiInput.value = '';
+    aiRecall = -1;
+    aiDraft = null;
+    ai_autosize();
+    s.messages.slice(-AI_MESSAGES_MAX).forEach(function (m) {
+        var copy = ai_plain_message(m);
+        ai_restore_message(copy);
+        state.ai.messages.push(copy);
+    });
+    log.active = s.id;
+    ailog_save(log);
+    if (!state.ai.messages.length) ai_render_empty();
+    ai_set_status('idle');
+    ai_history_close();
+    ai_scroll(true);
+}
+
+function ai_history_remove(id) {
+    clearTimeout(aiSaveTimer);   // a queued delta write must not resurrect it
+    ailog_commit();              // but the running conversation keeps its tail
+    var log = ailog_load();
+    var active = log.active;
+    log.sessions = log.sessions.filter(function (s) { return s.id !== id; });
+    if (active === id) log.active = '';
+    ailog_save(log);
+    if (active === id) ai_reset();
+    ai_history_render();
+}
+
+function ai_history_clear() {
+    if (!confirm('清空全部对话历史和输入记录？')) return;
+    clearTimeout(aiSaveTimer);
+    ailog_save({ v: 1, active: '', sessions: [], inputs: [] });
+    ai_reset();
+    ai_history_render();
+}
+
+// ------------------------------------------------------------ input recall
+
+function ai_caret_end() {
+    var n = els.aiInput.value.length;
+    try { els.aiInput.setSelectionRange(n, n); } catch (e) { }
+}
+
+// ↑/↓ walk the stored inputs. aiRecall -1 means the draft is being edited;
+// the draft comes back once the caret walks past the newest entry.
+function ai_recall_move(delta) {
+    var inputs = ailog_load().inputs;
+    if (!inputs.length) return false;
+    if (aiRecall < 0) {
+        if (delta > 0) return false;
+        aiDraft = els.aiInput.value;
+        aiRecall = inputs.length - 1;
+    } else {
+        aiRecall += delta;
+        if (aiRecall >= inputs.length) {
+            els.aiInput.value = aiDraft == null ? '' : aiDraft;
+            aiRecall = -1;
+            aiDraft = null;
+            ai_caret_end();
+            ai_autosize();
+            return true;
+        }
+        if (aiRecall < 0) aiRecall = 0;
+    }
+    els.aiInput.value = inputs[aiRecall];
+    ai_caret_end();
+    ai_autosize();
+    return true;
 }
 
 // Drain every complete event block from the buffer and keep the partial tail.
@@ -1069,6 +1350,13 @@ function ai_payload() {
         var m = msgs[i];
         if (m.role !== 'user' && m.role !== 'assistant') continue;
         var text = (m.text || '').trim();
+        // Past tool rows ride along as a short trace, otherwise the next turn
+        // cannot see which words were already tried and repeats them.
+        if (m.role === 'assistant' && Array.isArray(m.tools) && m.tools.length) {
+            var trace = m.tools.map(function (t) { return (t.text || '').trim(); })
+                .filter(Boolean).join('；');
+            if (trace) text = (text ? text + '\n\n' : '') + '（本轮检索：' + trace + '）';
+        }
         if (!text) continue;
         out.push({ role: m.role, content: text });
     }
@@ -1083,11 +1371,17 @@ function ai_send() {
     var ctrl = new AbortController();
     state.ai.ctrl = ctrl;
     els.aiInput.value = '';
+    aiRecall = -1;
+    aiDraft = null;
     ai_autosize();
 
     var user = { role: 'user', text: text };
     state.ai.messages.push(user);
     ai_append_message(user);
+
+    // Keep the log and the ↑ history current before the reply streams.
+    ailog_session();
+    ailog_commit();
 
     // Built before the empty assistant placeholder exists, so the payload ends
     // on the user turn the contract requires.
@@ -1166,7 +1460,15 @@ function bind_ai_panel() {
     els.aiNew.addEventListener('click', ai_new_chat);
     els.aiSend.addEventListener('click', ai_send);
     els.aiStop.addEventListener('click', ai_stop);
-    els.aiInput.addEventListener('input', ai_autosize);
+    els.aiHistoryBtn.addEventListener('click', ai_history_open);
+    els.aiHistoryClose.addEventListener('click', ai_history_close);
+    els.aiHistoryClear.addEventListener('click', ai_history_clear);
+    els.aiInput.addEventListener('input', function () {
+        // Typing takes over from the recalled entry; the draft is gone.
+        aiRecall = -1;
+        aiDraft = null;
+        ai_autosize();
+    });
     els.aiInput.addEventListener('keydown', function (e) {
         if (e.key === 'Enter' && !e.shiftKey) {
             if (e.isComposing) return;   // IME candidate pick, not a send
@@ -1176,7 +1478,25 @@ function bind_ai_panel() {
             // Stop first: one Esc must not also collapse the panel.
             e.preventDefault();
             e.stopPropagation();
-            if (ai_running()) ai_stop(); else ai_close();
+            if (!els.aiHistory.hidden) ai_history_close();
+            else if (ai_running()) ai_stop();
+            else ai_close();
+        } else if (!e.isComposing && !e.shiftKey && !e.altKey && !e.ctrlKey &&
+            !e.metaKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+            // ↑ only with the caret at the very start, ↓ only at the very end,
+            // so both arrows still move inside a long draft.
+            var from = els.aiInput.selectionStart;
+            var to = els.aiInput.selectionEnd;
+            if (e.key === 'ArrowUp') {
+                // Recalling again stays available even though the caret sits at
+                // the end of the recalled line (editing it leaves recall mode).
+                if (from === to && (aiRecall >= 0 || from === 0) && ai_recall_move(-1)) {
+                    e.preventDefault();
+                }
+            } else if (from === els.aiInput.value.length && to === from &&
+                ai_recall_move(1)) {
+                e.preventDefault();
+            }
         }
     });
 }
@@ -1351,6 +1671,13 @@ function bind_events() {
                     return;
                 }
             }
+        }
+        // Esc closes the history layer first, anywhere the caret is.
+        if (e.key === 'Escape' && els.dictPop.hidden && els.aiHistory &&
+            !els.aiHistory.hidden) {
+            e.preventDefault();
+            ai_history_close();
+            return;
         }
         // Esc stops a running answer wherever the caret is; a second Esc with
         // the panel focused collapses it (the drawer on narrow screens).
@@ -1747,6 +2074,11 @@ window.addEventListener('DOMContentLoaded', function () {
     els.aiStop = document.getElementById('ai-stop');
     els.aiNew = document.getElementById('ai-new');
     els.aiClose = document.getElementById('ai-close');
+    els.aiHistoryBtn = document.getElementById('ai-history-btn');
+    els.aiHistory = document.getElementById('ai-history');
+    els.aiHistoryList = document.getElementById('ai-history-list');
+    els.aiHistoryClose = document.getElementById('ai-history-close');
+    els.aiHistoryClear = document.getElementById('ai-history-clear');
     els.aiSplit = document.getElementById('ai-split');
     els.aiScrim = document.getElementById('ai-scrim');
 

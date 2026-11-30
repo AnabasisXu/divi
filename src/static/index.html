@@ -40,10 +40,21 @@
     <aside id="ai-panel" aria-label="AI 对话">
         <div id="ai-head">
             <span id="ai-title">AI 对话</span>
+            <button type="button" id="ai-history-btn" title="对话历史">历史</button>
             <button type="button" id="ai-new" title="新对话 (Alt+Shift+A)">新对话</button>
             <button type="button" id="ai-close" title="收起 (Esc)">×</button>
         </div>
         <div id="ai-log" role="log" aria-live="polite"></div>
+        <div id="ai-history" hidden aria-label="对话历史">
+            <div id="ai-history-head">
+                <span id="ai-history-title">对话历史</span>
+                <button type="button" id="ai-history-close" title="关闭 (Esc)">×</button>
+            </div>
+            <div id="ai-history-list" role="listbox" aria-label="会话列表"></div>
+            <div id="ai-history-foot">
+                <button type="button" id="ai-history-clear">清空全部</button>
+            </div>
+        </div>
         <div id="ai-state" hidden></div>
         <div id="ai-compose">
             <textarea id="ai-input" rows="2" placeholder="问词义、用法或让 AI 查词典…"></textarea>

@@ -1989,14 +1989,28 @@ def run_chat_ui(ctx, args):
 
                 step("no_left_ai_mode", no_left_ai_mode)
 
+                def chat_log():
+                    return page.evaluate(
+                        "() => { try { return JSON.parse(localStorage.getItem('prev.chat.log.v1') || 'null') }"
+                        " catch (e) { return null } }"
+                    )
+
+                def active_messages(log):
+                    log = log or {"sessions": [], "active": ""}
+                    for s in log.get("sessions") or []:
+                        if s.get("id") == log.get("active"):
+                            return s.get("messages") or []
+                    return []
+
                 def history_saved():
                     page.wait_for_timeout(500)
-                    raw = page.evaluate("() => localStorage.getItem('preview.aiHistory')")
-                    check(raw, "conversation history was not saved")
-                    saved = json.loads(raw)
-                    check(len(saved) >= 2, f"saved messages {len(saved)}")
-                    check(any(m.get("role") == "user" for m in saved), "saved history has no user turn")
-                    check(any(m.get("role") == "assistant" for m in saved), "saved history has no assistant turn")
+                    log = chat_log()
+                    check(log, "conversation log was not saved")
+                    messages = active_messages(log)
+                    check(len(messages) >= 2, f"saved messages {len(messages)}")
+                    check(any(m.get("role") == "user" for m in messages), "saved log has no user turn")
+                    check(any(m.get("role") == "assistant" for m in messages), "saved log has no assistant turn")
+                    check(log.get("inputs"), "input history was not saved")
 
                 step("history_saved", history_saved)
 
@@ -2012,12 +2026,16 @@ def run_chat_ui(ctx, args):
                 step("reload_restores", reload_restores)
 
                 def new_chat_shortcut():
+                    before = chat_log()
                     page.keyboard.press("Alt+Shift+A")
                     page.wait_for_function(
                         "() => document.activeElement && document.activeElement.id === 'ai-input'", timeout=3000
                     )
                     eq(page.locator(".ai-msg").count(), 0, "Alt+Shift+A did not clear the transcript")
-                    eq(page.evaluate("() => localStorage.getItem('preview.aiHistory')"), None, "history key survived")
+                    after = chat_log()
+                    check(len(after.get("sessions") or []) >= len(before.get("sessions") or []),
+                          "new chat dropped stored sessions")
+                    eq(after.get("active"), "", "new chat stayed attached to the old session")
                     check(page.locator("#ai-empty").count() == 1, "empty state not restored")
 
                 step("new_chat_shortcut", new_chat_shortcut)
@@ -2030,12 +2048,43 @@ def run_chat_ui(ctx, args):
                     page.wait_for_selector(".ai-msg.assistant", timeout=8000)
                     page.wait_for_timeout(500)
                     check(page.locator(".ai-msg").count() >= 2, "message missing before new-chat click")
+                    sessions_before = len(chat_log().get("sessions") or [])
                     page.click("#ai-new")
                     page.wait_for_timeout(200)
                     eq(page.locator(".ai-msg").count(), 0, "#ai-new did not clear the transcript")
-                    eq(page.evaluate("() => localStorage.getItem('preview.aiHistory')"), None, "history key survived #ai-new")
+                    eq(len(chat_log().get("sessions") or []), sessions_before,
+                       "#ai-new added an empty session to the log")
+                    check(all(s.get("messages") for s in chat_log().get("sessions") or []),
+                          "#ai-new left an empty session behind")
 
                 step("new_chat_button", new_chat_button)
+
+                def input_recall():
+                    page.fill("#ai-input", "")
+                    page.evaluate("() => document.getElementById('ai-input').setSelectionRange(0, 0)")
+                    page.keyboard.press("ArrowUp")
+                    eq(page.input_value("#ai-input"), "按钮清空测试", "↑ did not recall the last input")
+                    page.keyboard.press("ArrowUp")
+                    eq(page.input_value("#ai-input"), "再问一个问题", "↑ did not step to the older input")
+                    page.keyboard.press("ArrowDown")
+                    eq(page.input_value("#ai-input"), "按钮清空测试", "↓ did not step back to the newer input")
+
+                step("input_recall", input_recall)
+
+                def history_panel():
+                    page.click("#ai-history-btn")
+                    page.wait_for_selector("#ai-history-list .ai-hist-row", timeout=5000)
+                    rows = page.locator("#ai-history-list .ai-hist-row")
+                    check(rows.count() >= 1, "history list is empty")
+                    target = rows.filter(has_text="按钮清空测试").first
+                    check(target.count() == 1, "history row for the last question is missing")
+                    target.locator(".ai-hist-open").click()
+                    page.wait_for_selector(".ai-msg.user", timeout=5000)
+                    check("按钮清空测试" in page.inner_text(".ai-msg.user"),
+                          "picked session did not load its transcript")
+                    eq(page.get_attribute("#ai-history", "hidden"), "", "history overlay stayed open after pick")
+
+                step("history_panel", history_panel)
 
                 if page_errors:
                     step_result("page_errors", 0, "fail", "; ".join(page_errors))

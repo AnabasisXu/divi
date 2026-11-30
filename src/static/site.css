@@ -334,6 +334,7 @@ body.ai-open #ai-btn {
 }
 
 #ai-panel {
+    position: relative;
     flex: 0 0 var(--ai-width);
     width: var(--ai-width);
     min-width: 0;
@@ -368,6 +369,7 @@ body:not(.ai-open) #ai-split {
     text-overflow: ellipsis;
 }
 
+#ai-history-btn,
 #ai-new,
 #ai-close {
     flex: 0 0 auto;
@@ -382,6 +384,7 @@ body:not(.ai-open) #ai-split {
     cursor: pointer;
 }
 
+#ai-history-btn:hover,
 #ai-new:hover,
 #ai-close:hover {
     background: var(--row-hover);
@@ -392,8 +395,8 @@ body:not(.ai-open) #ai-split {
     min-height: 0;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding: 10px;
+    gap: 12px;
+    padding: 10px 10px 12px;
     overflow-y: auto;
     overflow-x: hidden;
     scrollbar-width: thin;
@@ -409,12 +412,13 @@ body:not(.ai-open) #ai-split {
 .ai-msg.user {
     align-self: flex-end;
     max-width: 92%;
-    padding: 5px 8px;
+    padding: 5px 9px;
     line-height: 1.55;
     white-space: pre-wrap;
     word-break: break-word;
     background: var(--row-active);
-    border-radius: 8px;
+    border: 1px solid #dbe6f2;
+    border-radius: 9px;
 }
 
 .ai-msg.assistant {
@@ -444,14 +448,16 @@ body:not(.ai-open) #ai-split {
 
 /* One compact activity line per tool call; the full summary is in the title. */
 .ai-tool {
-    padding: 0 6px;
+    padding: 0 8px;
     font-size: 11px;
-    line-height: 1.7;
+    line-height: 1.75;
     color: var(--muted);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    border-left: 2px solid var(--border-soft);
+    background: #f3f6fa;
+    border-left: 2px solid #cfdcea;
+    border-radius: 0 3px 3px 0;
 }
 
 .ai-tool.err {
@@ -479,10 +485,12 @@ body:not(.ai-open) #ai-split {
     overflow: hidden;
     text-overflow: ellipsis;
     cursor: pointer;
+    transition: background 0.12s, border-color 0.12s;
 }
 
 .ai-cite:hover {
     background: var(--row-active);
+    border-color: #b9d0e6;
 }
 
 .ai-hint {
@@ -584,6 +592,7 @@ body:not(.ai-open) #ai-split {
     border: 1px solid var(--accent);
     border-radius: 4px;
     cursor: pointer;
+    transition: background 0.12s, opacity 0.12s;
 }
 
 #ai-send:hover:enabled {
@@ -591,7 +600,7 @@ body:not(.ai-open) #ai-split {
 }
 
 #ai-send:disabled {
-    opacity: 0.5;
+    opacity: 0.42;
     cursor: default;
 }
 
@@ -618,6 +627,164 @@ body:not(.ai-open) #ai-split {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+}
+
+/* Chat history: an overlay over the whole panel, so the compose box keeps its
+   place and a narrow drawer does not need a second layout. */
+#ai-history {
+    position: absolute;
+    inset: 0;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    background: #fbfcfd;
+}
+
+#ai-history[hidden] {
+    display: none;
+}
+
+#ai-history-head {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 8px;
+    background: #fff;
+    border-bottom: 1px solid var(--border-soft);
+}
+
+#ai-history-title {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+#ai-history-close {
+    flex: 0 0 auto;
+    height: 24px;
+    padding: 0 7px;
+    font-family: inherit;
+    font-size: 12px;
+    color: #444;
+    background: #fff;
+    border: 1px solid var(--border-soft);
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+#ai-history-close:hover {
+    background: var(--row-hover);
+}
+
+#ai-history-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+}
+
+.ai-hist-row {
+    display: flex;
+    align-items: stretch;
+    gap: 2px;
+    border-radius: 5px;
+}
+
+.ai-hist-row:hover {
+    background: var(--row-hover);
+}
+
+.ai-hist-row[aria-current="true"] {
+    background: var(--row-active);
+}
+
+.ai-hist-open {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 6px 7px;
+    font-family: inherit;
+    font-size: 12px;
+    color: #333;
+    text-align: left;
+    background: transparent;
+    border: 0;
+    border-radius: 5px;
+    cursor: pointer;
+}
+
+.ai-hist-title {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.ai-hist-meta {
+    font-size: 11px;
+    color: var(--muted);
+}
+
+.ai-hist-row[aria-current="true"] .ai-hist-open {
+    color: var(--accent);
+}
+
+.ai-hist-del {
+    flex: 0 0 auto;
+    width: 26px;
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--muted);
+    background: transparent;
+    border: 0;
+    border-radius: 5px;
+    cursor: pointer;
+    opacity: 0.55;
+}
+
+.ai-hist-del:hover {
+    color: #b3261e;
+    background: #fbeeed;
+    opacity: 1;
+}
+
+.ai-hist-empty {
+    padding: 10px 8px;
+    font-size: 12px;
+    color: var(--muted);
+}
+
+#ai-history-foot {
+    flex: 0 0 auto;
+    padding: 6px 8px;
+    background: #fff;
+    border-top: 1px solid var(--border-soft);
+}
+
+#ai-history-clear {
+    height: 24px;
+    padding: 0 8px;
+    font-family: inherit;
+    font-size: 12px;
+    color: #b3261e;
+    background: #fff;
+    border: 1px solid #d9b7b4;
+    border-radius: 4px;
+    cursor: pointer;
+}
+
+#ai-history-clear:hover {
+    background: #fbeeed;
 }
 
 /* Narrow screens: the panel becomes an overlay drawer, width min(92vw, 420px). */
