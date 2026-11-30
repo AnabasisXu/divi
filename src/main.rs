@@ -2246,19 +2246,33 @@ mod tests {
             eprintln!("问：{question}");
             eprintln!("计划：head={:?} gloss={:?}", plan.head_terms, plan.gloss_groups);
             for (at, head) in listed.iter().take(10).enumerate() {
-                eprintln!("  {}. {head}", at + 1);
-                if std::env::var("PREV_VERBOSE").is_ok() {
-                    let body = match &got {
-                        Lookup::Answer(hit) => hit.body.clone(),
-                        Lookup::Shortlist(hits) => hits
+                let hit = match &got {
+                    Lookup::Answer(hit) => Some(hit),
+                    Lookup::Shortlist(hits) => hits.iter().find(|hit| &hit.head == head),
+                };
+                let Some(hit) = hit else { continue };
+                let matched: Vec<&str> = plan
+                    .gloss_groups
+                    .iter()
+                    .zip(&hit.groups_hit)
+                    .filter(|(_, hit)| **hit)
+                    .filter_map(|(group, _)| {
+                        group
                             .iter()
-                            .find(|hit| &hit.head == head)
-                            .map(|hit| hit.body.clone())
-                            .unwrap_or_default(),
-                    };
-                    let body: String = body.chars().take(70).collect();
-                    eprintln!("     {body}");
-                }
+                            .find(|term| hit.body.contains(term.as_str()))
+                            .map(String::as_str)
+                    })
+                    .collect();
+                let body: String = hit.body.chars().take(38).collect();
+                eprintln!(
+                    "  {}. {head}  组 {}/{}  命中 {:?}  {} 字  {}",
+                    at + 1,
+                    hit.groups_hit.iter().filter(|hit| **hit).count(),
+                    plan.gloss_groups.len(),
+                    matched,
+                    hit.body.chars().count(),
+                    body
+                );
             }
             if let Ok(expected) = std::env::var("PREV_EXPECT") {
                 let at = listed.iter().position(|head| head.contains(&expected));
