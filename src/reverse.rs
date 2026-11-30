@@ -147,9 +147,12 @@ fn candidates(dicts: &[Arc<Dict>], plan: &QueryPlan) -> Vec<Hit> {
     found.into_values().collect()
 }
 
-/// Two or more bracketed names mean the entry enumerates idioms.
+/// Entries that enumerate other headwords: bracketed idiom lists, or a run of
+/// semicolon-separated names. Both are index pages, not definitions.
 fn lists_idioms(body: &str) -> bool {
-    body.matches('【').count() >= 2 || body.matches('[').count() >= 2
+    body.matches('【').count() >= 2
+        || body.matches('[').count() >= 2
+        || body.matches(';').count() + body.matches('；').count() >= 5
 }
 
 /// How many query terms share at least one character with the headword.
@@ -250,3 +253,85 @@ fn span(hit: &Hit, plan: &QueryPlan) -> usize {
     }
     best
 }
+
+impl QueryPlan {
+    /// Parse the model's JSON into a plan. External text is untrusted: wrong
+    /// types, empty groups, and oversized terms are dropped here so the
+    /// retrieval side never sees an impossible plan.
+    pub(crate) fn parse(value: &serde_json::Value) -> Result<QueryPlan, String> {
+        fn terms(value: &serde_json::Value) -> Vec<String> {
+            value
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str())
+                        .map(str::trim)
+                        .filter(|term| !term.is_empty() && term.chars().count() <= 12)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        let head_terms = terms(&value["head_terms"]);
+        let gloss_groups: Vec<Vec<String>> = value["gloss_groups"]
+            .as_array()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .map(terms)
+                    .filter(|group| !group.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if head_terms.is_empty() && gloss_groups.is_empty() {
+            return Err("plan has no head terms and no gloss groups".to_string());
+        }
+        if gloss_groups.len() > 4 {
+            return Err(format!("plan has {} groups, at most 4", gloss_groups.len()));
+        }
+        Ok(QueryPlan {
+            head_terms,
+            gloss_groups,
+        })
+    }
+}
+
+/// Ask the provider for a plan and parse it. One retry, because the provider
+/// drops a fifth of its calls; a second failure is reported, not hidden.
+pub(crate) fn plan_from_question(cfg: &crate::ai::AiConfig, question: &str) -> Result<QueryPlan, String> {
+    let messages = vec![
+        serde_json::json!({"role": "system", "content": PLAN_PROMPT}),
+        serde_json::json!({"role": "user", "content": question}),
+    ];
+    let mut last = String::new();
+    for _ in 0..2 {
+        let reply = crate::ai::chat_mode(cfg, &messages, &serde_json::json!([]), "none")
+            .map_err(|error| error.message())?;
+        let text = reply.content;
+        let start = text.find('{');
+        let end = text.rfind('}');
+        let (Some(start), Some(end)) = (start, end) else {
+            last = format!("no JSON in answer: {text}");
+            continue;
+        };
+        let value: serde_json::Value = match serde_json::from_str(&text[start..=end]) {
+            Ok(value) => value,
+            Err(error) => {
+                last = format!("bad JSON: {error}");
+                continue;
+            }
+        };
+        match QueryPlan::parse(&value) {
+            Ok(plan) => return Ok(plan),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+const PLAN_PROMPT: &str = "把用户的问题拆成检索计划，只输出 JSON，不要解释。\
+问题通常涉及两个概念，每个概念给 2 到 4 个可能出现在成语释义里的词，不要照抄问题原词：\
+缺钱 → 穷、困、贫；文学 → 诗、文；话多 → 说话、嘴、啰嗦。\
+格式：{\"head_terms\": [], \"gloss_groups\": [[\"概念一的同义词\"], [\"概念二的同义词\"]]}\
+head_terms 只在你确定成语本身时填，否则留空数组。";

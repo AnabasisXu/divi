@@ -2207,6 +2207,67 @@ mod tests {
         assert_eq!(hits[0].head, "短");
     }
 
+    /// End to end: a natural-language question in, headwords out. Gated on
+    /// PREV_ASK so the normal suite never calls a provider.
+    #[test]
+    fn natural_language_question_returns_headwords() {
+        // The question arrives on the command line or through a file. The file
+        // path exists because a shell that quotes CJK and JSON inside sh -c
+        // mangles both.
+        let ask = std::env::var("PREV_ASK").or_else(|_| {
+            std::env::var("PREV_ASK_FILE").map(|path| fs::read_to_string(path).expect("ask file"))
+        });
+        let Ok(ask) = ask else {
+            eprintln!("PREV_ASK unset, skipping the end-to-end question");
+            return;
+        };
+        let mdx_path = PathBuf::from(std::env::var("PREV_EVAL_MDX").expect("PREV_EVAL_MDX"));
+        let cfg_path = std::env::var("PREV_AI_CONFIG").expect("PREV_AI_CONFIG");
+        let cfg = ai::AiConfig::load(Some(Path::new(&cfg_path)))
+            .expect("config reads")
+            .expect("config complete");
+        let mdx = open(&mdx_path).expect("dictionary opens");
+        let dicts = vec![Arc::new(Dict::new(0, mdx_path, mdx))];
+        for question in ask.split('|').map(str::trim).filter(|q| !q.is_empty()) {
+            let pinned = std::env::var("PREV_PLAN").or_else(|_| {
+                std::env::var("PREV_PLAN_FILE")
+                    .map(|path| fs::read_to_string(path).expect("plan file"))
+            });
+            let plan = match pinned {
+                Ok(pinned) => {
+                    let value: Value = serde_json::from_str(&pinned).expect("PREV_PLAN is JSON");
+                    crate::reverse::QueryPlan::parse(&value).expect("PREV_PLAN is a plan")
+                }
+                Err(_) => crate::reverse::plan_from_question(&cfg, question)
+                    .unwrap_or_else(|error| panic!("{question}: {error}")),
+            };
+            let got = crate::reverse::reverse_lookup(&dicts, &plan);
+            let listed = heads(&got);
+            eprintln!("问：{question}");
+            eprintln!("计划：head={:?} gloss={:?}", plan.head_terms, plan.gloss_groups);
+            for (at, head) in listed.iter().take(10).enumerate() {
+                eprintln!("  {}. {head}", at + 1);
+                if std::env::var("PREV_VERBOSE").is_ok() {
+                    let body = match &got {
+                        Lookup::Answer(hit) => hit.body.clone(),
+                        Lookup::Shortlist(hits) => hits
+                            .iter()
+                            .find(|hit| &hit.head == head)
+                            .map(|hit| hit.body.clone())
+                            .unwrap_or_default(),
+                    };
+                    let body: String = body.chars().take(70).collect();
+                    eprintln!("     {body}");
+                }
+            }
+            if let Ok(expected) = std::env::var("PREV_EXPECT") {
+                let at = listed.iter().position(|head| head.contains(&expected));
+                eprintln!("期望 {expected} 排第 {at:?}（1 基）");
+            }
+            assert!(!listed.is_empty(), "{question}: 0 candidates");
+        }
+    }
+
     fn rw(body: &str) -> String {
         rewrite_links_with("/i/", "/r/", body, |word| {
             if word == "foo" {
