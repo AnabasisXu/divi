@@ -44,7 +44,7 @@ const FACET_BODY_LIMIT: usize = 600;
 const CONCEPT_EXPAND_MAX: usize = 120;
 /// Words that appear in nearly every definition and say nothing about the
 /// concept the user asked for.
-const FACET_STOP: &[&str] = &[
+pub(crate) const FACET_STOP: &[&str] = &[
     // Function words and definition boilerplate. Structural labels are why a
     // whole-dictionary build would otherwise suggest 用法, 类别, 示例 first.
     "形容", "比喻", "没有", "的人", "一个", "什么", "就是", "可以", "表示", "用来",
@@ -983,7 +983,7 @@ fn facet_terms<'a>(
     rows
 }
 
-fn is_cjk(ch: char) -> bool {
+pub(crate) fn is_cjk(ch: char) -> bool {
     matches!(ch, '\u{4e00}'..='\u{9fff}')
 }
 

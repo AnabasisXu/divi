@@ -59,12 +59,20 @@ python3 tools/prevtest.py run --suite ui --artifacts ./artifacts
 python3 tools/reverse_eval.py --binary ./prev --dict idiom.mdx
 ```
 
-`reverse_eval.py` 跑 13 条成语用例。计划（桥接词）由人工给出，所以它衡量的是排序本身，不衡量「从问题里选出桥接词」——那是模型的事，不在这个循环里。
+`reverse_eval.py` 有两种模式：
 
-基线（2026-12-01，`idiom.mdx` 85,812 词头，84161 条入索引，1,819,347 postings，Windows release 产物）：
+- `--mode plan`：用例自带桥接词（穷 + 迟钝），衡量排序本身，与模型无关
+- `--mode describe`：只给问题，由服务端自己选词，这是端到端路径；另跑 3 条无反例
 
-- 索引构建 3.0 s，建好之后单次查询 < 1 ms（读 2–3 条正文）
-- Top1 13/13，Top3 13/13，13 条全部 complete
+基线（2026-12-01，`idiom.mdx` 85,812 词头，Windows release 产物）：
+
+| 模式 | Top1 | Top3 | 备注 |
+|---|---|---|---|
+| plan | 13/13 | 13/13 | 桥接词由人工给出；索引 3.0 s，单次查询 < 1 ms |
+| describe，DeepSeek-V4-Flash | 3/13 | 3/13 | 16 次调用无 provider 失败；反例 3/3 拒答 |
+| describe，DeepSeek-V4.1-Flash | 4/13 | 4/13 | 反例 2/3，N3 误报 |
+
+describe 的差距全部出在选词。模型给「智商/智力」，释义写「思想迟钝」；给「脾气/倔」，释义写「性格/耿直」。同一批用例换成正确桥接词就是 13/13，所以瓶颈是模型把问题翻译成释义用词的能力，不是召回和排序。
 
 ## 在 build 上运行
 

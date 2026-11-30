@@ -71,6 +71,20 @@ prev rev idiom.mdx --gloss 穷 --gloss 迟钝 -n 5
 - 没有条目满足全部概念时退回最窄的那个概念，并标记 `partial`（JSON 里 `complete=false`），不假装计划达成
 - 首次查询建正文索引：8.4 万条的词典约 3 秒，之后的单次查询不到 1 毫秒
 
+`--describe` 把一句话交给服务端拆成检索词：配了 `PREV_AI_*` 就调一次模型，失败或没配时退回本地切分。计划会原样打印，所以「选词错了」和「排序错了」能直接分开看。
+
+```sh
+prev rev idiom.mdx --describe "关于贫穷降低智商的成语" --ai-config divi-work.env
+# prev: plan model: 穷/贫困 + 愚/笨 (head 穷)
+# prev: 4 hit(s) after reading 4 bodies, 2 groups, 2 ms
+# 1. 反裘负薪  [idiom]
+#    match: 穷 / 愚 of 2
+```
+
+- 模型只负责给词。召回、收窄、排序、置信都不由它决定，同一份计划永远得到同一个答案
+- `plan model:` 是模型给的词，`plan local:` 是本地切分（模型不可用时的退路），括号里写明失败原因
+- 本地切分没有模型可用的语义，只能给出低置信候选：`complete=false`，别把它当答案
+
 ## 界面与快捷键
 
 | 操作 | 行为 |

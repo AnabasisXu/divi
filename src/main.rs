@@ -9,6 +9,7 @@
 mod ai;
 mod aitools;
 mod mdict;
+mod plan;
 mod reverse;
 
 use actix_web::http::StatusCode;
@@ -1620,7 +1621,7 @@ fn help() -> ! {
         "prev — single-file MDict (.mdx) viewer\n\
          \n\
          usage: prev <path>... [-g GROUP]... [--ai-config FILE] [--port N] [--base PATH]\n\
-         \x20      prev rev <path>... --gloss TERMS [--gloss TERMS]... [-n N] [--json]\n\
+         \x20      prev rev <path>... (--gloss TERMS | --describe TEXT) [-n N] [--json]\n\
          \n\
          \x20 <path>            .mdx file, or a directory searched for *.mdx\n\
          \x20 -g, --group NAME   add the paths listed in NAME.txt\n\
@@ -1633,6 +1634,7 @@ fn help() -> ! {
          rev finds headwords from meaning instead of spelling. Each --gloss is one\n\
          concept whose comma-separated terms are alternatives; concepts are ANDed.\n\
          \x20 --gloss A,B       one concept, e.g. --gloss 穷,困 --gloss 迟钝\n\
+         \x20 --describe TEXT   plan the terms from a sentence (provider, else local)\n\
          \x20 --head WORD       a word the user named; ranks headwords repeating it\n\
          \x20 -n N              print N hits (default 5)\n\
          \x20 --json            machine-readable plan, answer, and hits\n\
@@ -1667,14 +1669,15 @@ fn terms(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// `prev rev`: print the ranked answer and exit. No server and no provider, so
-/// a wrong answer is reproduced with the same command that showed it.
-fn run_reverse(dicts: &[Arc<Dict>], plan: reverse::Plan, limit: usize, as_json: bool) {
-    // Build every index first so the number below is the search. The build logs
-    // its own timing to stderr, where it cannot hide inside the answer.
-    for dict in dicts {
-        let _ = dict.gloss();
-    }
+/// `prev rev`: print the ranked answer and exit. The plan and the ranking are
+/// the only inputs, so the same command always shows the same answer.
+fn run_reverse(
+    dicts: &[Arc<Dict>],
+    plan: reverse::Plan,
+    origin: Option<&str>,
+    limit: usize,
+    as_json: bool,
+) {
     let started = std::time::Instant::now();
     let answer = reverse::search(dicts, &plan, limit);
     if as_json {
@@ -1702,6 +1705,7 @@ fn run_reverse(dicts: &[Arc<Dict>], plan: reverse::Plan, limit: usize, as_json: 
         println!(
             "{}",
             json!({
+                "plan": origin,
                 "groups": plan.groups.len(),
                 "complete": answer.complete,
                 "indexed": answer.indexed,
@@ -1711,6 +1715,9 @@ fn run_reverse(dicts: &[Arc<Dict>], plan: reverse::Plan, limit: usize, as_json: 
             })
         );
         return;
+    }
+    if let Some(origin) = origin {
+        println!("prev: plan {origin}");
     }
     if !answer.indexed {
         println!("prev: a dictionary has no gloss index and was skipped");
@@ -1951,6 +1958,7 @@ async fn main() -> std::io::Result<()> {
     }
     let mut gloss_groups: Vec<Vec<String>> = Vec::new();
     let mut head_terms: Vec<String> = Vec::new();
+    let mut describe: Option<String> = None;
     let mut rev_limit: usize = 5;
     let mut rev_json = false;
     while let Some(a) = args.next() {
@@ -1968,13 +1976,14 @@ async fn main() -> std::io::Result<()> {
             }
             "--help" | "-h" => help(),
             "--version" | "-V" => version(),
-            "--gloss" | "--head" | "-n" | "--json" if !reverse => usage(),
+            "--gloss" | "--head" | "--describe" | "-n" | "--json" if !reverse => usage(),
             "--gloss" => gloss_groups.push(
                 args.next()
                     .map(|raw| terms(&raw))
                     .unwrap_or_default(),
             ),
             "--head" => head_terms.push(args.next().unwrap_or_else(|| usage())),
+            "--describe" => describe = Some(args.next().unwrap_or_else(|| usage())),
             "-n" => {
                 rev_limit = args
                     .next()
@@ -1986,8 +1995,12 @@ async fn main() -> std::io::Result<()> {
             _ => inputs.push(a),
         }
     }
-    if reverse && gloss_groups.iter().all(Vec::is_empty) {
-        eprintln!("prev: rev needs at least one --gloss TERMS");
+    if reverse && describe.is_some() && !gloss_groups.iter().all(Vec::is_empty) {
+        eprintln!("prev: --describe and --gloss are two ways to give a plan; pick one");
+        std::process::exit(2);
+    }
+    if reverse && describe.is_none() && gloss_groups.iter().all(Vec::is_empty) {
+        eprintln!("prev: rev needs --gloss TERMS or --describe TEXT");
         std::process::exit(2);
     }
     for spec in &groups {
@@ -2040,19 +2053,6 @@ async fn main() -> std::io::Result<()> {
         println!("prev: {} dictionaries, {total} entries", dicts.len());
     }
 
-    if reverse {
-        run_reverse(
-            &dicts,
-            reverse::Plan {
-                groups: gloss_groups,
-                head: head_terms,
-            },
-            rev_limit,
-            rev_json,
-        );
-        std::process::exit(0);
-    }
-
     let ai_path = ai_config_path.or_else(default_ai_config);
     let ai_config = match AiConfig::load(ai_path.as_deref()) {
         Ok(config) => config,
@@ -2065,6 +2065,37 @@ async fn main() -> std::io::Result<()> {
         if ai_config.is_some() {
             println!("prev: AI config {}", path.display());
         }
+    }
+
+    if reverse {
+        // Local plans need the postings for their frequencies; a search needs
+        // the index anyway. Building it here keeps the reported search time
+        // free of the build.
+        for dict in &dicts {
+            let _ = dict.gloss();
+        }
+        let planned = describe
+            .as_deref()
+            .map(|text| plan::build(&dicts, ai_config.as_ref(), text));
+        let (plan, origin) = match planned {
+            Some(planned) => {
+                let label = planned.label();
+                (planned.plan, Some(label))
+            }
+            None => (
+                reverse::Plan {
+                    groups: gloss_groups,
+                    head: head_terms,
+                },
+                None,
+            ),
+        };
+        if plan.groups.is_empty() {
+            eprintln!("prev: no usable search terms in that description");
+            std::process::exit(1);
+        }
+        run_reverse(&dicts, plan, origin.as_deref(), rev_limit, rev_json);
+        std::process::exit(0);
     }
 
     let (tx, _rx) = broadcast::channel(32);

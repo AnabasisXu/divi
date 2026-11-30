@@ -12,7 +12,7 @@
 //! and either of those". The previous ranking used literal distances between
 //! characters instead, where 文 inside 文辞 counted the same as 诗文.
 
-use crate::aitools::{gloss_body, intersect, snippet_at};
+use crate::aitools::{gloss_body, intersect, is_cjk, snippet_at};
 use crate::Dict;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -107,6 +107,9 @@ pub(crate) fn search(dicts: &[Arc<Dict>], plan: &Plan, limit: usize) -> Answer {
                     continue;
                 };
                 verified += 1;
+                if lists_entries(&body) {
+                    continue;
+                }
                 hits.push(Hit {
                     dict: dict.id,
                     k_id,
@@ -168,20 +171,26 @@ fn group_union(postings: &HashMap<char, Vec<u32>>, group: &[String]) -> Vec<u32>
     ids
 }
 
-/// The group that covers the fewest entries. Used only when no entry meets the
-/// whole plan: the narrowest group is the one the caller most likely meant.
+/// When no entry meets the whole plan, the smallest groups are read together,
+/// rarest first, until the verification budget is used. That is the closest the
+/// index can get: entries answering several of the concepts still outrank
+/// entries answering one, because the ranking decides afterwards.
 fn closest(postings: &HashMap<char, Vec<u32>>, groups: &[Vec<String>]) -> Vec<u32> {
-    let mut best: Option<Vec<u32>> = None;
-    for group in groups {
-        let union = group_union(postings, group);
-        if union.is_empty() {
-            continue;
+    let mut unions: Vec<Vec<u32>> = groups
+        .iter()
+        .map(|group| group_union(postings, group))
+        .filter(|union| !union.is_empty())
+        .collect();
+    unions.sort_by_key(Vec::len);
+    let mut combined: Vec<u32> = Vec::new();
+    for union in unions {
+        let joined = merge(&combined, union);
+        if !combined.is_empty() && joined.len() > MAX_VERIFIED {
+            break;
         }
-        if best.as_ref().is_none_or(|current| union.len() < current.len()) {
-            best = Some(union);
-        }
+        combined = joined;
     }
-    best.unwrap_or_default()
+    combined
 }
 
 fn merge(left: &[u32], right: Vec<u32>) -> Vec<u32> {
@@ -210,6 +219,26 @@ fn merge(left: &[u32], right: Vec<u32>) -> Vec<u32> {
     out.extend_from_slice(&left[i..]);
     out.extend_from_slice(&right[j..]);
     out
+}
+
+/// A page that lists other headwords answers the query by repeating it, not by
+/// defining it. Six four-character entries in a row is the shape those index
+/// pages have; a definition quotes at most a couple of examples.
+fn lists_entries(body: &str) -> bool {
+    let mut run = 0usize;
+    for token in body.split([';', '；', '、', '`']) {
+        let token = token.trim();
+        let width = token.chars().count();
+        if width == 4 && token.chars().all(is_cjk) {
+            run += 1;
+            if run >= 6 {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
 }
 
 /// For each group, the longest term found in the body; empty means unmet. The
@@ -353,6 +382,22 @@ mod tests {
         .collect();
         let plan = [vec!["穷".to_string(), "困".to_string()], vec!["诗".to_string()]];
         assert_eq!(recall(&postings, &plan), vec![5]);
+    }
+
+    #[test]
+    fn a_page_listing_idioms_is_not_an_answer() {
+        let page = "位于第2字的成语有`8` 百鸟朝凤; 坌鸟先飞; 笨鸟先飞; 飞鸟惊蛇; 飞鸟依人; 倦鸟知还; 笼鸟槛猿";
+        assert!(lists_entries(page));
+        let entry = "穷：困厄；短：短小。指人一到无路可走的时候，思想迟钝，办法也就不多了。";
+        assert!(!lists_entries(entry));
+    }
+
+    #[test]
+    fn the_fallback_reads_the_smallest_group_first() {
+        let postings: HashMap<char, Vec<u32>> =
+            [('穷', vec![1, 2, 3]), ('智', vec![4])].into_iter().collect();
+        let groups = vec![vec!["穷".to_string()], vec!["智".to_string()]];
+        assert_eq!(closest(&postings, &groups), vec![1, 2, 3, 4]);
     }
 
     #[test]
