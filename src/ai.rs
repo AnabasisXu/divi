@@ -8,10 +8,10 @@
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// Answer budget for both rounds. The final answer is prose, not a word list.
 const MAX_ANSWER_TOKENS: u64 = 900;
@@ -474,68 +474,35 @@ fn stream_once(
     Ok(count)
 }
 
-/// Append one timestamped line to the provider log. Used by the chat loop for
-/// rounds and tool calls, so one question leaves a readable trace.
-pub(crate) fn log_line(message: &str) {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    append_log(&format!("ts={ts} {message}\n"));
-}
-
-/// Append one line per provider round. A failure here never affects the chat.
+/// Append one `provider` event per attempt. A failure here never affects the
+/// chat. The request id comes from the thread-local context `log` keeps, so a
+/// provider line joins the chat that issued it even when the file interleaves.
 fn log_provider(phase: &str, elapsed: Duration, cfg: &AiConfig, outcome: Result<usize, &AiError>) {
-    let status = match outcome {
-        Ok(count) if count == 0 => "ok".to_string(),
-        Ok(count) => format!("ok deltas={count}"),
-        Err(AiError::Timeout) => "timeout".to_string(),
-        Err(AiError::Status(code)) => format!("status={code}"),
-        Err(AiError::Transport(detail)) => format!("transport={detail}"),
-        Err(AiError::Parse(detail)) => format!("parse={detail}"),
-        Err(AiError::NotConfigured) => "not-configured".to_string(),
-    };
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let line = format!(
-        "ts={ts} {phase} ms={} model={} {status}\n",
-        elapsed.as_millis(),
-        cfg.model
-    );
-    append_log(&line);
-}
-
-fn log_path() -> Option<std::path::PathBuf> {
-    if let Ok(path) = std::env::var("PREV_AI_LOG") {
-        let path = path.trim();
-        if !path.is_empty() {
-            return Some(std::path::PathBuf::from(path));
+    let mut fields = json!({
+        "phase": phase,
+        "ms": elapsed.as_millis() as u64,
+        "model": cfg.model.clone(),
+        "ok": outcome.is_ok(),
+    });
+    match outcome {
+        Ok(count) if count > 0 => fields["deltas"] = json!(count),
+        Ok(_) => {}
+        Err(AiError::Timeout) => fields["error"] = json!("timeout"),
+        Err(AiError::Status(code)) => {
+            fields["error"] = json!("status");
+            fields["http_status"] = json!(code);
         }
+        Err(AiError::Transport(detail)) => {
+            fields["error"] = json!("transport");
+            fields["detail"] = json!(detail);
+        }
+        Err(AiError::Parse(detail)) => {
+            fields["error"] = json!("parse");
+            fields["detail"] = json!(detail);
+        }
+        Err(AiError::NotConfigured) => fields["error"] = json!("not-configured"),
     }
-    let base = std::env::var("APPDATA")
-        .map(std::path::PathBuf::from)
-        .ok()
-        .or_else(|| std::env::var("XDG_STATE_HOME").map(std::path::PathBuf::from).ok())
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|home| std::path::PathBuf::from(home).join(".local").join("state"))
-        })?;
-    Some(base.join("prev").join("prev.log"))
-}
-
-fn append_log(line: &str) {
-    let Some(path) = log_path() else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = file.write_all(line.as_bytes());
-    }
+    crate::log::event("provider", fields);
 }
 
 fn classify(err: ureq::Error) -> AiError {

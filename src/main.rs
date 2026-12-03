@@ -8,6 +8,7 @@
 
 mod ai;
 mod aitools;
+mod log;
 mod mdict;
 mod plan;
 mod reverse;
@@ -977,6 +978,16 @@ fn run_chat(
     tx: mpsc::UnboundedSender<ChatMsg>,
 ) {
     let started = std::time::Instant::now();
+    log::begin_request();
+    log::event("request", json!({
+        "question": input.turns.last().map(|turn| turn.content.clone()).unwrap_or_default(),
+        "turns": input.turns.len(),
+        "model": cfg.model.clone(),
+        "dicts": dicts
+            .iter()
+            .map(|dict| json!({"id": dict.id, "name": dict.name, "entries": dict.mdx.count()}))
+            .collect::<Vec<_>>(),
+    }));
     let tools = aitools::schemas(dicts);
     let mut messages = chat_messages(dicts, &input);
     let mut rounds = 0usize;
@@ -995,6 +1006,11 @@ fn run_chat(
         let reply = match ai::chat_mode(&cfg, &messages, &tools, choice) {
             Ok(reply) => reply,
             Err(error) => {
+                log::event("fail", json!({
+                    "phase": "chat",
+                    "round": rounds,
+                    "error": error.message(),
+                }));
                 let _ = send(
                     &tx,
                     ChatMsg::Fail {
@@ -1006,11 +1022,12 @@ fn run_chat(
             }
         };
         rounds += 1;
-        ai::log_line(&format!(
-            "chat round={rounds} choice={choice} calls={} ms={}",
-            reply.tool_calls.len(),
-            call_started.elapsed().as_millis()
-        ));
+        log::event("chat", json!({
+            "round": rounds,
+            "choice": choice,
+            "calls": reply.tool_calls.len(),
+            "ms": call_started.elapsed().as_millis() as u64,
+        }));
 
         // Nothing has been written yet: the handler uses this to pick a status
         // code for an unreachable provider and to start the stream otherwise.
@@ -1034,12 +1051,20 @@ fn run_chat(
                 if ttft_ms.is_none() {
                     ttft_ms = Some(started.elapsed().as_millis() as u64);
                 }
-                if !send(&tx, ChatMsg::Delta(reply.content)) {
+                if !send(&tx, ChatMsg::Delta(reply.content.clone())) {
                     return;
                 }
             }
             let _ = send_citations(&citations, &tx);
             let total_ms = started.elapsed().as_millis() as u64;
+            log::event("answer", json!({
+                "text": reply.content,
+                "citations": citations_json(&citations),
+                "ttft_ms": ttft_ms.unwrap_or(total_ms),
+                "total_ms": total_ms,
+                "rounds": rounds,
+                "tools": executed,
+            }));
             let _ = send(&tx, ChatMsg::Done(json!({
                 "rounds": rounds,
                 "tool_calls": executed,
@@ -1119,14 +1144,20 @@ fn run_chat(
                 }
             }
             let status = if outcome.ok { "ok" } else { "error" };
-            ai::log_line(&format!(
-                "tool name={} status={} ms={} args={} summary={}",
-                call.name,
-                status,
-                took.as_millis(),
-                json_brief(&call.args),
-                outcome.summary
-            ));
+            let digest = item_digest(&outcome);
+            log::event("tool", json!({
+                "round": rounds,
+                "name": call.name,
+                "status": status,
+                "ms": took.as_millis() as u64,
+                "args": call.args,
+                "summary": outcome.summary.clone(),
+                "total": digest["total"].clone(),
+                "offset": digest["offset"].clone(),
+                "has_more": digest["has_more"].clone(),
+                "indexed": digest["indexed"].clone(),
+                "items": digest["items"].clone(),
+            }));
             if !send(
                 &tx,
                 ChatMsg::Tool(json!({
@@ -1147,9 +1178,15 @@ fn run_chat(
         }
         executed += calls.len();
         let more = searched && rounds < MAX_TOOL_ROUNDS && executed < aitools::MAX_TOOL_CALLS;
-        ai::log_line(&format!(
-            "round n={rounds} executed={executed} searched={searched} hit={hit} more={more}"
-        ));
+        log::event("round", json!({
+            "round": rounds,
+            "executed": executed,
+            "searched": searched,
+            "hit": hit,
+            "more": more,
+            "missed": &missed,
+            "recap": &recap,
+        }));
         if !more {
             break;
         }
@@ -1178,30 +1215,44 @@ fn run_chat(
     }));
 
     let mut streamed = false;
+    let mut answer = String::new();
     let result = ai::chat_stream(&cfg, &messages, &json!([]), &mut |chunk| {
         if ttft_ms.is_none() {
             ttft_ms = Some(started.elapsed().as_millis() as u64);
         }
         streamed = true;
+        answer.push_str(chunk);
         let _ = tx.send(ChatMsg::Delta(chunk.to_string()));
     });
 
     // Citations follow the text stream, as in the frozen event order.
     let mut seen: Vec<(usize, u32)> = Vec::new();
+    let mut cited: Vec<Value> = Vec::new();
     for citation in citations {
         if seen.contains(&(citation.dict, citation.k_id)) {
             continue;
         }
         seen.push((citation.dict, citation.k_id));
+        cited.push(json!({
+            "dict": citation.dict,
+            "k_id": citation.k_id,
+            "word": &citation.word,
+            "name": &citation.name,
+        }));
         let _ = tx.send(ChatMsg::Citation(citation));
     }
 
     let total_ms = started.elapsed().as_millis() as u64;
     match result {
         Ok(_) => {
-            ai::log_line(&format!(
-                "done rounds={rounds} tools={executed} ms={total_ms}"
-            ));
+            log::event("answer", json!({
+                "text": answer,
+                "citations": cited,
+                "ttft_ms": ttft_ms.unwrap_or(total_ms),
+                "total_ms": total_ms,
+                "rounds": rounds + 1,
+                "tools": executed,
+            }));
             let _ = send(&tx, ChatMsg::Done(json!({
                 "rounds": rounds + 1,
                 "tool_calls": executed,
@@ -1210,10 +1261,14 @@ fn run_chat(
             })));
         }
         Err(error) => {
-            ai::log_line(&format!(
-                "fail rounds={rounds} tools={executed} ms={total_ms} error={}",
-                error.message()
-            ));
+            log::event("fail", json!({
+                "phase": "stream",
+                "rounds": rounds,
+                "tools": executed,
+                "ms": total_ms,
+                "error": error.message(),
+                "partial": streamed,
+            }));
             let _ = send(&tx, ChatMsg::Fail {
                 error,
                 partial: streamed,
@@ -1235,14 +1290,53 @@ fn call_term(args: &Value) -> Option<String> {
     None
 }
 
-/// Tool args as one compact line for the provider log.
-fn json_brief(value: &Value) -> String {
-    let text = value.to_string();
-    let mut out: String = text.chars().take(160).collect();
-    if text.chars().count() > 160 {
-        out.push('…');
-    }
-    out
+/// The part of a tool result worth logging: totals plus the head of the hit
+/// list with stable ids. Kept to 20 rows so an eval can compute where a target
+/// ranked without guessing from a prose summary.
+fn item_digest(outcome: &aitools::Outcome) -> Value {
+    let data = &outcome.result["data"];
+    let offset = data.get("offset").and_then(Value::as_u64).unwrap_or(0);
+    let items: Vec<Value> = data
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .take(20)
+                .enumerate()
+                .filter_map(|(at, row)| {
+                    let k_id = row.get("k_id").and_then(Value::as_u64)?;
+                    Some(json!({
+                        "k_id": k_id,
+                        "word": row.get("word").and_then(Value::as_str).unwrap_or(""),
+                        "dict": row.get("dict").and_then(Value::as_u64),
+                        "rank": offset + at as u64 + 1,
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "total": data.get("total").cloned().unwrap_or(Value::Null),
+        "offset": offset,
+        "has_more": data.get("has_more").cloned().unwrap_or(Value::Null),
+        "indexed": data.get("indexed").cloned().unwrap_or(Value::Null),
+        "items": items,
+    })
+}
+
+/// Citations in the shape the log stores, before the SSE event consumes them.
+fn citations_json(citations: &[Citation]) -> Vec<Value> {
+    citations
+        .iter()
+        .map(|citation| {
+            json!({
+                "dict": citation.dict,
+                "k_id": citation.k_id,
+                "word": &citation.word,
+                "name": &citation.name,
+            })
+        })
+        .collect()
 }
 fn render_chat_msg(msg: ChatMsg) -> Bytes {
     match msg {
@@ -2105,6 +2199,23 @@ async fn main() -> std::io::Result<()> {
             println!("prev: AI config {}", path.display());
         }
     }
+    if let Some(path) = log::path_display() {
+        println!("prev: log {path}");
+    }
+    log::event("startup", json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": env!("PREV_BUILD_TIME"),
+        "ai": ai_config.is_some(),
+        "dicts": dicts
+            .iter()
+            .map(|dict| json!({
+                "id": dict.id,
+                "name": dict.name,
+                "entries": dict.mdx.count(),
+                "path": dict.path.display().to_string(),
+            }))
+            .collect::<Vec<_>>(),
+    }));
 
     if reverse {
         // Local plans need the postings for their frequencies; a search needs
@@ -2775,5 +2886,35 @@ mod chat_tests {
             .find(|message| message["role"] == "assistant")
             .unwrap();
         assert_eq!(assistant["tool_calls"][0]["function"]["name"], "list_dictionaries");
+    }
+
+    /// The log's hit list is what an eval reads to locate a target. Ranks carry
+    /// the page offset and the list stops at the page the model actually saw.
+    #[test]
+    fn tool_digest_keeps_rank_and_caps_rows() {
+        let rows: Vec<Value> = (1..=25)
+            .map(|id| json!({"k_id": id, "word": format!("w{id}"), "dict": 0}))
+            .collect();
+        let outcome = aitools::Outcome {
+            ok: true,
+            result: json!({"ok": true, "data": {
+                "items": rows,
+                "total": 25,
+                "offset": 5,
+                "has_more": true,
+                "indexed": true,
+            }}),
+            summary: String::new(),
+            citations: Vec::new(),
+        };
+        let digest = item_digest(&outcome);
+        assert_eq!(digest["total"], 25);
+        assert_eq!(digest["offset"], 5);
+        assert_eq!(digest["has_more"], true);
+        assert_eq!(digest["indexed"], true);
+        assert_eq!(digest["items"].as_array().unwrap().len(), 20);
+        assert_eq!(digest["items"][0]["rank"], 6);
+        assert_eq!(digest["items"][0]["k_id"], 1);
+        assert_eq!(digest["items"][19]["k_id"], 20);
     }
 }

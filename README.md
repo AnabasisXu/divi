@@ -217,20 +217,22 @@ AI 查释义走 `search_glosses`，每本词典第一次调用时建一张「字
 
 `search_glosses` 还接受 `also` 数组，要求多个词同时出现在同一释义里，例如 `text=穷`、`also=[说话]`，一次求出交集，省掉两轮搜索后模型自己比对。
 
-`PREV_AI_TIMEOUT` 设单轮 provider 超时秒数，默认 120，范围 5 到 600。连接类错误自动重试一次，超时不重试。每次调用追加一行日志到 `%APPDATA%\prev\prev.log`（POSIX 是 `$XDG_STATE_HOME/prev/prev.log`），可用 `PREV_AI_LOG` 指定路径：
+`PREV_AI_TIMEOUT` 设单轮 provider 超时秒数，默认 120，范围 5 到 600。连接类错误自动重试一次，超时不重试。日志是 JSONL，一行一个事件，写到 `%APPDATA%\prev\prev.log`（POSIX 是 `$XDG_STATE_HOME/prev/prev.log`），可用 `PREV_AI_LOG` 指定路径。启动时控制台会打印实际路径。
+
+每个请求先写一条 `request`，带 `req`、问题原文、模型和词典清单；之后同一请求的 `chat`、`provider`、`tool`、`round`、`answer`、`fail` 都重复这个 `req`，所以并发对话和 CLI 运行也能从同一个文件里拆开。
 
 ```
-ts=1796044586 chat round=1 choice=required calls=1 ms=2111
-ts=1796044586 tool name=search_glosses status=ok ms=16 args={"text":"qqzzxx"} summary=释义含 qqzzxx：0 条
-ts=1796044586 round n=1 executed=1 searched=true hit=false retry=true
-ts=1796044587 chat round=2 choice=auto calls=0 ms=1533
-ts=1796044569 stream ms=25416 model=DeepSeek-V4-Flash ok deltas=164
-ts=1796044569 done rounds=1 tools=2 ms=50884
+{"ts":1796300000123,"pid":7332,"req":"7332-1796300000100-0","ev":"request","question":"贫穷的诗人会写得更好","model":"DeepSeek-V4-Flash","dicts":[{"id":0,"name":"idiom","entries":85812}]}
+{"ts":1796300000240,"pid":7332,"req":"7332-1796300000100-0","ev":"provider","phase":"chat","ms":1116,"model":"DeepSeek-V4-Flash","ok":true}
+{"ts":1796300000241,"pid":7332,"req":"7332-1796300000100-0","ev":"chat","round":1,"choice":"required","calls":1,"ms":1117}
+{"ts":1796300000242,"pid":7332,"req":"7332-1796300000100-0","ev":"tool","round":1,"name":"reverse_lookup","status":"ok","ms":9,"args":{"groups":[["穷","贫"],["诗","文"]]},"summary":"反查（2 组）：4 条","total":4,"offset":0,"has_more":false,"indexed":null,"items":[{"k_id":67373,"word":"穷而后工","dict":0,"rank":1}]}
+{"ts":1796300000250,"pid":7332,"req":"7332-1796300000100-0","ev":"round","round":1,"executed":1,"searched":true,"hit":true,"more":true,"missed":[],"recap":["穷 → 反查（2 组）：4 条"]}
+{"ts":1796300000800,"pid":7332,"req":"7332-1796300000100-0","ev":"answer","text":"……","citations":[{"dict":0,"k_id":67373,"word":"穷而后工","name":"idiom"}],"ttft_ms":4800,"total_ms":7900,"rounds":2,"tools":1}
 ```
 
-带工具的回答最多两轮检索。第一轮强制调用工具；全部落空时补一轮，并把死词写进提示，要求换词；再落空就直接作答。跨轮上下文里，客户端会把上一轮的工具摘要附在 assistant 消息后面，模型能看到哪些词已经试过。
+`tool` 事件的 `items` 只记前 20 条，带 `k_id`、词头、词典和 `rank`，`total`/`offset`/`has_more`/`indexed` 是同一结果的计数。要算目标词条排第几、目标是否落在展示窗口外，直接读这几个字段，不需要再跑一遍 CLI。`fail` 带 `phase` 和错误分类，`provider` 带耗时、HTTP 状态和流式分片数。
 
-每行一个事件：`chat` 是工具轮，`tool` 是一次工具调用，`round` 记录是否触发重试，`stream` 是最终回答，`done` 是收尾。搜索全部落空时，循环会再做一轮 `choice=auto`，让模型换词重试；命中则不重试。
+带工具的回答最多四轮检索。第一轮强制调用工具，之后由模型自己决定是否继续；每轮把结果摘要回灌给模型。跨轮上下文里，客户端会把上一轮的工具摘要附在 assistant 消息后面。
 
 ## 反查词典
 
