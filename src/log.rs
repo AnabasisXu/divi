@@ -77,16 +77,9 @@ fn log_path() -> Option<PathBuf> {
             return Some(PathBuf::from(path));
         }
     }
-    let base = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| std::env::var("XDG_STATE_HOME").map(PathBuf::from).ok())
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|home| PathBuf::from(home).join(".local").join("state"))
-        })?;
-    Some(base.join("prev").join("prev.log"))
+    // Next to the binary, so a checkout or install keeps its trace with it.
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join("prev.log"))
 }
 
 fn append_line(line: &str) {

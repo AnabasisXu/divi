@@ -217,7 +217,7 @@ AI 查释义走 `search_glosses`，每本词典第一次调用时建一张「字
 
 `search_glosses` 还接受 `also` 数组，要求多个词同时出现在同一释义里，例如 `text=穷`、`also=[说话]`，一次求出交集，省掉两轮搜索后模型自己比对。
 
-`PREV_AI_TIMEOUT` 设单轮 provider 超时秒数，默认 120，范围 5 到 600。连接类错误自动重试一次，超时不重试。日志是 JSONL，一行一个事件，写到 `%APPDATA%\prev\prev.log`（POSIX 是 `$XDG_STATE_HOME/prev/prev.log`），可用 `PREV_AI_LOG` 指定路径。启动时控制台会打印实际路径。
+`PREV_AI_TIMEOUT` 设单轮 provider 超时秒数，默认 120，范围 5 到 600。连接类错误自动重试一次，超时不重试。日志是 JSONL，一行一个事件，写在可执行文件旁边的 `prev.log`（通常是 `prev/prev.log`），可用 `PREV_AI_LOG` 指定路径。启动时控制台会打印实际路径。不要再用 `> prev.log 2>&1` 重定向控制台，那会和管理日志写同一个文件；控制台输出请重定向到别的文件。
 
 每个请求先写一条 `request`，带 `req`、问题原文、模型和词典清单；之后同一请求的 `chat`、`provider`、`tool`、`round`、`answer`、`fail` 都重复这个 `req`，所以并发对话和 CLI 运行也能从同一个文件里拆开。
 
