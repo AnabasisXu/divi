@@ -12,6 +12,7 @@ mod log;
 mod mdict;
 mod plan;
 mod reverse;
+mod text;
 
 use actix_web::http::StatusCode;
 use actix_web::web::Bytes;

@@ -10,8 +10,9 @@
 //! requirements and the answer is labelled local.
 
 use crate::ai::{self, AiConfig};
-use crate::aitools::{is_cjk, FACET_STOP};
+use crate::aitools::FACET_STOP;
 use crate::reverse::Plan;
+use crate::text::is_cjk;
 use crate::Dict;
 use serde_json::{json, Value};
 use std::sync::Arc;
