@@ -16,6 +16,19 @@ use std::sync::Arc;
 /// Tool executions allowed per question. The loop is multi-round now, so the
 /// budget has to cover a correction round, not just one blind query.
 pub(crate) const MAX_TOOL_CALLS: usize = 10;
+/// Tools that answer by finding entries. A round that only ran utilities does
+/// not earn a correction round, so the chat loop needs this list; it lives next
+/// to the schemas so a new tool is added in one place.
+pub(crate) const SEARCH_TOOLS: &[&str] = &[
+    "search_glosses",
+    "search_words",
+    "search_entries",
+    "lookup_concept",
+    "lookup_word",
+    "get_entry",
+    "reverse_lookup",
+ ];
+
 /// Entry text is cut here before it reaches the provider.
 pub(crate) const ENTRY_CHARS: usize = 1200;
 const MAX_ROWS: usize = 10;
@@ -1316,12 +1329,12 @@ fn lookup_concept(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
 /// The reverse dictionary keys by the words used in definitions, so "贫穷"
 /// reaches "穷困" and "贫寒" without a thesaurus.
 fn expand_concept(dict: &Dict, concept: &str) -> Vec<(String, String)> {
-    let Ok(index) = dict.mdx.index() else {
+    let Ok(words) = dict.mdx.words() else {
         return Vec::new();
     };
     let mut out: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    for keyword in concept_keywords(&index.words, concept, CONCEPT_EXPAND_MAX) {
+    for keyword in concept_keywords(words, concept, CONCEPT_EXPAND_MAX) {
         let Some(k_id) = dict.mdx.find(keyword) else {
             continue;
         };

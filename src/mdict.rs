@@ -521,6 +521,28 @@ impl Mdx {
         index.find(word).map(|i| i as u32 + 1)
     }
 
+    /// Headword and its 1-based id at a zero-based position. The id is what
+    /// every other method takes, so callers never add one by hand.
+    pub(crate) fn entry_at(&self, at: usize) -> Result<Option<(String, u32)>, String> {
+        let index = self.index()?;
+        Ok(index
+            .words
+            .get(at)
+            .map(|word| (word.clone(), at as u32 + 1)))
+    }
+
+    /// Entries in the built key index. `count` answers from the header before
+    /// the index exists; this always reads the real list.
+    pub(crate) fn entry_count(&self) -> Result<usize, String> {
+        Ok(self.index()?.words.len())
+    }
+
+    /// Headwords in key order. Reads better than `index().words` at call sites
+    /// and keeps `KeyIndex` an implementation detail.
+    pub(crate) fn words(&self) -> Result<&[String], String> {
+        Ok(&self.index()?.words)
+    }
+
     /// Headwords starting with `query`, at most `limit`, exact case variants
     /// included. Binary search only; this is the tool-facing search, never the
     /// linear page scan.
@@ -575,8 +597,8 @@ impl Mdx {
     pub(crate) fn matching_ids(
         &self,
         q: &str,
-        regex: bool,
         desc: bool,
+        regex: bool,
     ) -> Result<Vec<u32>, String> {
         let index = self.index()?;
         let matcher = WordMatcher::new(q, regex)?;

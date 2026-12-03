@@ -453,7 +453,7 @@ fn build_export(
     let mut groups: Vec<(&Arc<Dict>, Vec<u32>)> = Vec::with_capacity(dicts.len());
     let mut hits = 0usize;
     for dict in dicts {
-        let ids = dict.mdx.matching_ids(q, regex, desc)?;
+        let ids = dict.mdx.matching_ids(q, desc, regex)?;
         hits += ids.len();
         groups.push((dict, ids));
     }
@@ -947,10 +947,7 @@ fn run_chat(
                 call_term(&call.args).unwrap_or_else(|| call.name.clone()),
                 outcome.summary
             ));
-            if matches!(
-                call.name.as_str(),
-                "search_glosses" | "search_words" | "search_entries" | "lookup_concept" | "lookup_word" | "get_entry" | "reverse_lookup"
-            ) {
+            if aitools::SEARCH_TOOLS.contains(&call.name.as_str()) {
                 searched = true;
                 if outcome.found() {
                     hit = true;
@@ -1510,9 +1507,12 @@ fn rpc_load_text(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, Str
 
 fn rpc_random(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
     let _ = params;
-    let index = dict.mdx.index()?;
-    let i = rand_index(index.words.len());
-    Ok(json!({"word": index.words[i], "k_id": (i + 1) as u32}))
+    let n = dict.mdx.entry_count()?;
+    let (word, k_id) = dict
+        .mdx
+        .entry_at(rand_index(n))?
+        .ok_or("dictionary has no entries")?;
+    Ok(json!({"word": word, "k_id": k_id}))
 }
 
 fn rpc_initials(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
@@ -1523,7 +1523,7 @@ fn rpc_initials(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, Stri
 fn rpc_jump(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
     let at = param_usize(params, 0, 0);
     let desc = param_bool(params, 1);
-    let n = dict.mdx.index()?.words.len();
+    let n = dict.mdx.entry_count()?;
     let at = at.min(n.saturating_sub(1));
     let offset = if desc {
         n.saturating_sub(1).saturating_sub(at)
