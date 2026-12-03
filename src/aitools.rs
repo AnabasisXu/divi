@@ -8,7 +8,7 @@ use crate::ai::ToolCall;
 use crate::mdict::title_case;
 use crate::text::{definition_region, is_cjk, snippet_at, strip_html, truncate};
 use crate::text::{SNIPPET_CHARS, SNIPPET_RADIUS};
-use crate::Dict;
+use crate::dict::Dict;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;

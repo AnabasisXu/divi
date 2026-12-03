@@ -13,7 +13,7 @@ use crate::ai::{self, AiConfig};
 use crate::aitools::FACET_STOP;
 use crate::reverse::Plan;
 use crate::text::is_cjk;
-use crate::Dict;
+use crate::dict::Dict;
 use serde_json::{json, Value};
 use std::sync::Arc;
 

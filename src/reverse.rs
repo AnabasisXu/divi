@@ -14,7 +14,7 @@
 
 use crate::aitools::{gloss_body, intersect};
 use crate::text::{is_cjk, snippet_at};
-use crate::Dict;
+use crate::dict::Dict;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
