@@ -45,7 +45,7 @@ const FACET_BODY_LIMIT: usize = 600;
 const CONCEPT_EXPAND_MAX: usize = 120;
 /// Words that appear in nearly every definition and say nothing about the
 /// concept the user asked for.
-const FACET_STOP: &[&str] = &[
+pub(crate) const FACET_STOP: &[&str] = &[
     // Function words and definition boilerplate. Structural labels are why a
     // whole-dictionary build would otherwise suggest 用法, 类别, 示例 first.
     "形容", "比喻", "没有", "的人", "一个", "什么", "就是", "可以", "表示", "用来",
@@ -574,6 +574,7 @@ impl GlossIndex {
     pub(crate) fn candidates(&self, needle: &str) -> Option<Vec<u32>> {
         intersect(&self.postings, needle)
     }
+
 }
 
 /// Navigation pages list every headword as an `entry://` link and define
@@ -1018,11 +1019,11 @@ fn facet_terms<'a>(
     rows
 }
 
-fn is_cjk(ch: char) -> bool {
+pub(crate) fn is_cjk(ch: char) -> bool {
     matches!(ch, '\u{4e00}'..='\u{9fff}')
 }
 
-fn snippet_at(text: &str, needle: &str) -> String {
+pub(crate) fn snippet_at(text: &str, needle: &str) -> String {
     let lower = text.to_lowercase();
     let Some(pos) = lower.find(needle) else {
         return truncate(text, SNIPPET_RADIUS * 2).0;
@@ -1156,7 +1157,7 @@ fn lookup(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
 /// ("贫穷的诗人会写得更好" -> 穷而后工), where a substring search has to
 /// guess words and usually guesses wrong.
 fn reverse(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
-    use crate::reverse::{Lookup, QueryPlan};
+    use crate::reverse::{search, Plan};
 
     let Some(groups) = call.args.get("groups").and_then(Value::as_array) else {
         return Outcome::error("groups is required: an array of term arrays, one per concept");
@@ -1200,14 +1201,11 @@ fn reverse(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
         })
         .unwrap_or_default();
     let total_groups = gloss_groups.len();
-    let plan = QueryPlan {
-        head_terms,
-        gloss_groups,
+    let plan = Plan {
+        groups: gloss_groups,
+        head: head_terms,
     };
-    let hits = match crate::reverse::reverse_lookup(dicts, &plan) {
-        Lookup::Answer(hit) => vec![hit],
-        Lookup::Shortlist(hits) => hits,
-    };
+    let hits = search(dicts, &plan, 10).hits;
     if hits.is_empty() {
         return Outcome::ok(
             json!({"items": [], "total": 0, "groups": total_groups}),
@@ -1222,22 +1220,22 @@ fn reverse(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
             .get(hit.dict)
             .map(|dict| dict.name.clone())
             .unwrap_or_default();
-        let coverage = hit.groups_hit.iter().filter(|covered| **covered).count();
-        let snippet: String = hit.body.chars().take(160).collect();
+        let coverage = hit.matched.iter().filter(|term| !term.is_empty()).count();
+        let snippet = hit.snippet();
         items.push(json!({
             "dict": hit.dict,
             "name": name,
             "k_id": hit.k_id,
-            "word": hit.head,
+            "word": hit.word,
             "snippet": snippet,
             "coverage": coverage,
             "groups": total_groups,
         }));
-        heads.push(hit.head.clone());
+        heads.push(hit.word.clone());
         citations.push(Citation {
             dict: hit.dict,
             k_id: hit.k_id,
-            word: hit.head.clone(),
+            word: hit.word.clone(),
             name,
         });
     }

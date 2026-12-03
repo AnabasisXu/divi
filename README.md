@@ -53,6 +53,38 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 - 目录递归不跟随符号链接目录；同一文件重复给出只加载一次；解析失败的词典跳过并打印原因
 - **群组**：`-g NAME` 读取 `NAME.txt`，一行一个路径，`#` 起注释，相对路径按组文件所在目录解析；`-g ./path/file.txt` 也可直接给文件。组文件默认放在 `$PREVIEW_GROUP_DIR`，未设置时 Windows 取 `%APPDATA%\prev\groups`、POSIX 取 `$XDG_CONFIG_HOME/prev/groups`。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束
 
+### 命令行反查
+
+`prev rev` 从意思找词头，不启服务、不联网：每个 `--gloss` 是一个概念，逗号分隔的多个词是同一概念的备选，概念之间是 AND。
+
+```sh
+prev rev idiom.mdx --gloss 穷 --gloss 迟钝 -n 5
+# prev: 3 hit(s) after reading 3 bodies, 2 groups, 0 ms
+# 1. 人穷智短  [idiom]
+#    match: 穷 / 迟钝 of 2
+#    …穷：困厄；短：短小。指人一到无路可走的时候，思想迟钝，办法也就不多了。…
+```
+
+- `--gloss A,B` 可重复；`--head WORD` 表示用户直接说出的词，词头含它的条目优先
+- `-n N` 输出条数（默认 5）；`--json` 输出可解析结果，含 `complete`、`verified`、`ms`
+- 排序键依次是「覆盖了几个概念 → 命中的词有多长 → 词头是否重复该词 → 正文长度 → 词典与 k_id」，全部确定性；同一计划同一词典，结果不变
+- 没有条目满足全部概念时退回最窄的那个概念，并标记 `partial`（JSON 里 `complete=false`），不假装计划达成
+- 首次查询建正文索引：8.4 万条的词典约 3 秒，之后的单次查询不到 1 毫秒
+
+`--describe` 把一句话交给服务端拆成检索词：配了 `PREV_AI_*` 就调一次模型，失败或没配时退回本地切分。计划会原样打印，所以「选词错了」和「排序错了」能直接分开看。
+
+```sh
+prev rev idiom.mdx --describe "关于贫穷降低智商的成语" --ai-config divi-work.env
+# prev: plan model: 穷/贫困 + 愚/笨 (head 穷)
+# prev: 4 hit(s) after reading 4 bodies, 2 groups, 2 ms
+# 1. 反裘负薪  [idiom]
+#    match: 穷 / 愚 of 2
+```
+
+- 模型只负责给词。召回、收窄、排序、置信都不由它决定，同一份计划永远得到同一个答案
+- `plan model:` 是模型给的词，`plan local:` 是本地切分（模型不可用时的退路），括号里写明失败原因
+- 本地切分没有模型可用的语义，只能给出低置信候选：`complete=false`，别把它当答案
+
 ## 界面与快捷键
 
 | 操作 | 行为 |

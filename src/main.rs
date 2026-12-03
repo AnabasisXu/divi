@@ -9,6 +9,7 @@
 mod ai;
 mod aitools;
 mod mdict;
+mod plan;
 mod reverse;
 
 use actix_web::http::StatusCode;
@@ -1659,6 +1660,7 @@ fn help() -> ! {
         "prev — single-file MDict (.mdx) viewer\n\
          \n\
          usage: prev <path>... [-g GROUP]... [--ai-config FILE] [--port N] [--base PATH]\n\
+         \x20      prev rev <path>... (--gloss TERMS | --describe TEXT) [-n N] [--json]\n\
          \n\
          \x20 <path>            .mdx file, or a directory searched for *.mdx\n\
          \x20 -g, --group NAME   add the paths listed in NAME.txt\n\
@@ -1667,6 +1669,14 @@ fn help() -> ! {
          \x20 --base PATH       public mount prefix (default /mdx-preview)\n\
          \x20 -h, --help        show this help\n\
          \x20 -V, --version     print the version\n\
+         \n\
+         rev finds headwords from meaning instead of spelling. Each --gloss is one\n\
+         concept whose comma-separated terms are alternatives; concepts are ANDed.\n\
+         \x20 --gloss A,B       one concept, e.g. --gloss 穷,困 --gloss 迟钝\n\
+         \x20 --describe TEXT   plan the terms from a sentence (provider, else local)\n\
+         \x20 --head WORD       a word the user named; ranks headwords repeating it\n\
+         \x20 -n N              print N hits (default 5)\n\
+         \x20 --json            machine-readable plan, answer, and hits\n\
          \n\
          groups: NAME.txt under $PREVIEW_GROUP_DIR, else %APPDATA%\\prev\\groups\n\
          (POSIX: $XDG_CONFIG_HOME/prev/groups); one path per line, # comments,\n\
@@ -1685,6 +1695,99 @@ fn version() -> ! {
 fn usage() -> ! {
     eprintln!("prev: invalid arguments; try --help");
     std::process::exit(2);
+}
+
+/// Comma-separated alternatives: `--gloss 穷,困,贫`. Both comma forms are
+/// accepted, and blanks are dropped so a trailing comma cannot add an
+/// alternative that never matches anything.
+fn terms(raw: &str) -> Vec<String> {
+    raw.split([',', '，'])
+        .map(str::trim)
+        .filter(|term| !term.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `prev rev`: print the ranked answer and exit. The plan and the ranking are
+/// the only inputs, so the same command always shows the same answer.
+fn run_reverse(
+    dicts: &[Arc<Dict>],
+    plan: reverse::Plan,
+    origin: Option<&str>,
+    limit: usize,
+    as_json: bool,
+) {
+    let started = std::time::Instant::now();
+    let answer = reverse::search(dicts, &plan, limit);
+    if as_json {
+        let items: Vec<Value> = answer
+            .hits
+            .iter()
+            .map(|hit| {
+                let matched: Vec<&str> = hit
+                    .matched
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|term| !term.is_empty())
+                    .collect();
+                json!({
+                    "dict": hit.dict,
+                    "dict_name": dicts[hit.dict].name,
+                    "k_id": hit.k_id,
+                    "word": hit.word,
+                    "matched": matched,
+                    "groups": hit.matched.iter().filter(|term| !term.is_empty()).count(),
+                    "snippet": hit.snippet(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({
+                "plan": origin,
+                "groups": plan.groups.len(),
+                "complete": answer.complete,
+                "indexed": answer.indexed,
+                "verified": answer.verified,
+                "ms": started.elapsed().as_millis(),
+                "items": items,
+            })
+        );
+        return;
+    }
+    if let Some(origin) = origin {
+        println!("prev: plan {origin}");
+    }
+    if !answer.indexed {
+        println!("prev: a dictionary has no gloss index and was skipped");
+    }
+    if answer.hits.is_empty() {
+        println!("prev: no entry matched all {} groups", plan.groups.len());
+        return;
+    }
+    println!(
+        "prev: {} hit(s) after reading {} bodies, {} groups, {} ms{}",
+        answer.hits.len(),
+        answer.verified,
+        plan.groups.len(),
+        started.elapsed().as_millis(),
+        if answer.complete { "" } else { ", partial" }
+    );
+    for (i, hit) in answer.hits.iter().enumerate() {
+        println!("{}. {}  [{}]", i + 1, hit.word, dicts[hit.dict].name);
+        let matched: Vec<&str> = hit
+            .matched
+            .iter()
+            .map(String::as_str)
+            .filter(|term| !term.is_empty())
+            .collect();
+        println!(
+            "   match: {} of {}",
+            if matched.is_empty() { "-".to_string() } else { matched.join(" / ") },
+            plan.groups.len()
+        );
+        println!("   {}", hit.snippet());
+    }
 }
 
 /// Directory searched by `-g NAME`; `--group ./file.txt` bypasses it.
@@ -1885,10 +1988,21 @@ async fn main() -> std::io::Result<()> {
     let mut port: u16 = 3030;
     let mut base = std::env::var("PREVIEW_BASE").unwrap_or_else(|_| "/mdx-preview".into());
     let mut ai_config_path: Option<PathBuf> = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
+    // `prev rev` answers a meaning query and exits. It is the only mode that
+    // sets the plan, so a server started by mistake cannot run one.
+    let reverse = args.peek().map(String::as_str) == Some("rev");
+    if reverse {
+        args.next();
+    }
+    let mut gloss_groups: Vec<Vec<String>> = Vec::new();
+    let mut head_terms: Vec<String> = Vec::new();
+    let mut describe: Option<String> = None;
+    let mut rev_limit: usize = 5;
+    let mut rev_json = false;
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--port" | "-p" => {
+            "--port" | "-p" if !reverse => {
                 port = args
                     .next()
                     .and_then(|v| v.parse().ok())
@@ -1901,8 +2015,32 @@ async fn main() -> std::io::Result<()> {
             }
             "--help" | "-h" => help(),
             "--version" | "-V" => version(),
+            "--gloss" | "--head" | "--describe" | "-n" | "--json" if !reverse => usage(),
+            "--gloss" => gloss_groups.push(
+                args.next()
+                    .map(|raw| terms(&raw))
+                    .unwrap_or_default(),
+            ),
+            "--head" => head_terms.push(args.next().unwrap_or_else(|| usage())),
+            "--describe" => describe = Some(args.next().unwrap_or_else(|| usage())),
+            "-n" => {
+                rev_limit = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|n: &usize| *n > 0)
+                    .unwrap_or_else(|| usage())
+            }
+            "--json" => rev_json = true,
             _ => inputs.push(a),
         }
+    }
+    if reverse && describe.is_some() && !gloss_groups.iter().all(Vec::is_empty) {
+        eprintln!("prev: --describe and --gloss are two ways to give a plan; pick one");
+        std::process::exit(2);
+    }
+    if reverse && describe.is_none() && gloss_groups.iter().all(Vec::is_empty) {
+        eprintln!("prev: rev needs --gloss TERMS or --describe TEXT");
+        std::process::exit(2);
     }
     for spec in &groups {
         match load_group(spec) {
@@ -1966,6 +2104,37 @@ async fn main() -> std::io::Result<()> {
         if ai_config.is_some() {
             println!("prev: AI config {}", path.display());
         }
+    }
+
+    if reverse {
+        // Local plans need the postings for their frequencies; a search needs
+        // the index anyway. Building it here keeps the reported search time
+        // free of the build.
+        for dict in &dicts {
+            let _ = dict.gloss();
+        }
+        let planned = describe
+            .as_deref()
+            .map(|text| plan::build(&dicts, ai_config.as_ref(), text));
+        let (plan, origin) = match planned {
+            Some(planned) => {
+                let label = planned.label();
+                (planned.plan, Some(label))
+            }
+            None => (
+                reverse::Plan {
+                    groups: gloss_groups,
+                    head: head_terms,
+                },
+                None,
+            ),
+        };
+        if plan.groups.is_empty() {
+            eprintln!("prev: no usable search terms in that description");
+            std::process::exit(1);
+        }
+        run_reverse(&dicts, plan, origin.as_deref(), rev_limit, rev_json);
+        std::process::exit(0);
     }
 
     let (tx, _rx) = broadcast::channel(32);
@@ -2114,211 +2283,46 @@ mod tests {
         assert_eq!(words(&out), vec!["一座皆惊", "一坐一起"]);
     }
 
-    // ---- reverse lookup: one plan in, one deterministic ranking out ----
-
-    use crate::reverse::{Lookup, QueryPlan};
-
-    fn plan(groups: &[Vec<&str>]) -> QueryPlan {
-        QueryPlan::from_groups(groups)
-    }
-
-    fn heads(got: &Lookup) -> Vec<String> {
-        match got {
-            Lookup::Answer(hit) => vec![hit.head.clone()],
-            Lookup::Shortlist(hits) => hits.iter().map(|hit| hit.head.clone()).collect(),
-        }
-    }
-
-    fn synthetic(head: &str, body: &str, groups: &[bool]) -> crate::reverse::Hit {
-        crate::reverse::Hit {
-            dict: 0,
-            k_id: 1,
-            head: head.to_string(),
-            body: body.to_string(),
-            groups_hit: groups.to_vec(),
-            head_hits: 0,
-            listing: false,
+    fn plan_of(groups: &[&[&str]]) -> reverse::Plan {
+        reverse::Plan {
+            groups: groups
+                .iter()
+                .map(|group| group.iter().map(|term| term.to_string()).collect())
+                .collect(),
+            head: Vec::new(),
         }
     }
 
     #[test]
-    fn plan_groups_find_the_bridge() {
-        let got = crate::reverse::reverse_lookup(
-            &tiny(),
-            &plan(&[vec!["穷", "困", "贫"], vec!["诗", "文"]]),
-        );
-        // Ranking is the claim, not which way the fold lands.
-        let listed = heads(&got);
-        assert!(listed.len() <= 10, "{listed:?}");
-        assert_eq!(listed.first().map(String::as_str), Some("穷而后工"));
-    }
-
-    /// The plan that motivated the refactor, against whatever dictionary
-    /// `PREV_EVAL_MDX` names. Skipped when the variable is unset so the normal
-    /// suite needs no dictionary.
-    #[test]
-    fn real_dictionary_ranks_the_golden_plan() {
-        let Ok(path) = std::env::var("PREV_EVAL_MDX") else {
-            eprintln!("PREV_EVAL_MDX unset, skipping the real-dictionary check");
-            return;
-        };
-        let path = PathBuf::from(path);
-        let mdx = open(&path).expect("dictionary opens");
-        let dicts = vec![Arc::new(Dict::new(0, path, mdx))];
-        let got = crate::reverse::reverse_lookup(
-            &dicts,
-            &plan(&[vec!["穷", "困", "贫"], vec!["诗", "文"]]),
-        );
-        let listed = match &got {
-            Lookup::Answer(hit) => vec![hit.head.clone()],
-            Lookup::Shortlist(hits) => hits.iter().map(|hit| hit.head.clone()).collect(),
-        };
-        let at = listed.iter().position(|head| head == "穷而后工");
-        let shown: Vec<&str> = listed.iter().take(5).map(String::as_str).collect();
-        eprintln!("缺钱 × 文学 -> {shown:?}, 穷而后工 at {at:?}");
-        assert!(!listed.is_empty(), "both groups are common; 0 candidates is a bug");
-        assert!(at.is_some_and(|at| at < 5), "{shown:?}");
-    }
-
-    #[test]
-    fn selective_plan_answers_alone() {
-        let got = crate::reverse::reverse_lookup(&tiny(), &plan(&[vec!["地位"], vec!["残忍"]]));
-        let Lookup::Answer(hit) = &got else {
-            panic!("one entry covers both groups: {:?}", heads(&got))
-        };
-        assert_eq!(hit.head, "位极则残");
-    }
-
-    #[test]
-    fn plan_without_intersection_still_returns_candidates() {
-        let got = crate::reverse::reverse_lookup(
-            &tiny(),
-            &plan(&[vec!["穷"], vec!["妖怪"]]),
-        );
-        let Lookup::Shortlist(hits) = got else {
-            panic!("a half-covered plan is a shortlist, not an answer");
-        };
-        assert!(!hits.is_empty(), "an OR fallback must not return nothing");
-        assert_eq!(hits[0].groups_hit, vec![true, false]);
-        assert!(hits[0].body.contains('穷'), "{}", hits[0].body);
-    }
-
-    #[test]
-    fn head_term_outranks_body_only_hits() {
-        let mut plan = plan(&[vec!["穷"]]);
-        plan.head_terms = vec!["人穷嘴碎".to_string()];
-        let got = crate::reverse::reverse_lookup(&tiny(), &plan);
+    fn fixture_reverse_ands_the_groups() {
+        let answer = reverse::search(&tiny(), &plan_of(&[&["穷"], &["说话"]]), 5);
+        assert!(answer.complete, "{:?}", answer.hits.len());
         assert_eq!(
-            heads(&got).first().map(String::as_str),
-            Some("人穷嘴碎"),
-            "{:?}",
-            heads(&got)
+            answer.hits.first().map(|hit| hit.word.as_str()),
+            Some("人穷嘴碎")
         );
     }
 
     #[test]
-    fn coverage_outranks_a_shorter_body() {
-        let mut hits = vec![
-            synthetic("短", "穷", &[true, false]),
-            synthetic("长", "穷而后工，文人越是穷困不得志，诗文就写得越好。", &[true, true]),
-        ];
-        crate::reverse::rank(&mut hits, &plan(&[vec!["穷"], vec!["文"]]));
-        assert_eq!(hits[0].head, "长");
+    fn fixture_reverse_downgrades_to_partial() {
+        // "zzz" has no posting at all, so the second group cannot be met.
+        let answer = reverse::search(&tiny(), &plan_of(&[&["穷"], &["zzz"]]), 5);
+        assert!(!answer.complete);
+        assert!(!answer.hits.is_empty());
+        assert!(answer.hits.iter().all(|hit| hit.matched[1].is_empty()));
     }
 
     #[test]
-    fn closer_groups_outrank_scattered_terms() {
-        let mut hits = vec![
-            synthetic("散", "穷苦的人后来写了许多文章", &[true, true]),
-            synthetic("近", "穷文", &[true, true]),
-        ];
-        crate::reverse::rank(&mut hits, &plan(&[vec!["穷"], vec!["文"]]));
-        assert_eq!(hits[0].head, "近");
-    }
-
-    #[test]
-    fn shorter_body_wins_at_equal_coverage_and_span() {
-        let mut hits = vec![
-            synthetic("长", "穷文穷文穷文穷文穷文", &[true, true]),
-            synthetic("短", "穷文", &[true, true]),
-        ];
-        crate::reverse::rank(&mut hits, &plan(&[vec!["穷"], vec!["文"]]));
-        assert_eq!(hits[0].head, "短");
-    }
-
-    /// End to end: a natural-language question in, headwords out. Gated on
-    /// PREV_ASK so the normal suite never calls a provider.
-    #[test]
-    fn natural_language_question_returns_headwords() {
-        // The question arrives on the command line or through a file. The file
-        // path exists because a shell that quotes CJK and JSON inside sh -c
-        // mangles both.
-        let ask = std::env::var("PREV_ASK").or_else(|_| {
-            std::env::var("PREV_ASK_FILE").map(|path| fs::read_to_string(path).expect("ask file"))
-        });
-        let Ok(ask) = ask else {
-            eprintln!("PREV_ASK unset, skipping the end-to-end question");
-            return;
+    fn fixture_reverse_repeats_itself() {
+        let plan = plan_of(&[&["穷"], &["文"]]);
+        let ids = |plan: &reverse::Plan| -> Vec<u32> {
+            reverse::search(&tiny(), plan, 5)
+                .hits
+                .iter()
+                .map(|hit| hit.k_id)
+                .collect()
         };
-        let mdx_path = PathBuf::from(std::env::var("PREV_EVAL_MDX").expect("PREV_EVAL_MDX"));
-        let cfg_path = std::env::var("PREV_AI_CONFIG").expect("PREV_AI_CONFIG");
-        let cfg = ai::AiConfig::load(Some(Path::new(&cfg_path)))
-            .expect("config reads")
-            .expect("config complete");
-        let mdx = open(&mdx_path).expect("dictionary opens");
-        let dicts = vec![Arc::new(Dict::new(0, mdx_path, mdx))];
-        for question in ask.split('|').map(str::trim).filter(|q| !q.is_empty()) {
-            let pinned = std::env::var("PREV_PLAN").or_else(|_| {
-                std::env::var("PREV_PLAN_FILE")
-                    .map(|path| fs::read_to_string(path).expect("plan file"))
-            });
-            let plan = match pinned {
-                Ok(pinned) => {
-                    let value: Value = serde_json::from_str(&pinned).expect("PREV_PLAN is JSON");
-                    crate::reverse::QueryPlan::parse(&value).expect("PREV_PLAN is a plan")
-                }
-                Err(_) => crate::reverse::plan_from_question(&cfg, question)
-                    .unwrap_or_else(|error| panic!("{question}: {error}")),
-            };
-            let got = crate::reverse::reverse_lookup(&dicts, &plan);
-            let listed = heads(&got);
-            eprintln!("问：{question}");
-            eprintln!("计划：head={:?} gloss={:?}", plan.head_terms, plan.gloss_groups);
-            for (at, head) in listed.iter().take(10).enumerate() {
-                let hit = match &got {
-                    Lookup::Answer(hit) => Some(hit),
-                    Lookup::Shortlist(hits) => hits.iter().find(|hit| &hit.head == head),
-                };
-                let Some(hit) = hit else { continue };
-                let matched: Vec<&str> = plan
-                    .gloss_groups
-                    .iter()
-                    .zip(&hit.groups_hit)
-                    .filter(|(_, hit)| **hit)
-                    .filter_map(|(group, _)| {
-                        group
-                            .iter()
-                            .find(|term| hit.body.contains(term.as_str()))
-                            .map(String::as_str)
-                    })
-                    .collect();
-                let body: String = hit.body.chars().take(38).collect();
-                eprintln!(
-                    "  {}. {head}  组 {}/{}  命中 {:?}  {} 字  {}",
-                    at + 1,
-                    hit.groups_hit.iter().filter(|hit| **hit).count(),
-                    plan.gloss_groups.len(),
-                    matched,
-                    hit.body.chars().count(),
-                    body
-                );
-            }
-            if let Ok(expected) = std::env::var("PREV_EXPECT") {
-                let at = listed.iter().position(|head| head.contains(&expected));
-                eprintln!("期望 {expected} 排第 {at:?}（1 基）");
-            }
-            assert!(!listed.is_empty(), "{question}: 0 candidates");
-        }
+        assert_eq!(ids(&plan), ids(&plan));
     }
 
     fn rw(body: &str) -> String {

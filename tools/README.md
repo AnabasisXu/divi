@@ -49,6 +49,31 @@ python3 tools/prevtest.py run --suite ui --artifacts ./artifacts
 | perf | 启动、索引、RSS、200 次 lookup 的 p50/p95 |
 | ui | 焦点、过滤高亮、键盘选词、F5、Ctrl+L/R/P、词典切换、Alt+1、历史、拖动分栏、热重载；每步截图 |
 
+## 反向查词评测
+
+`prev rev` 跑的是确定性内核：每个 `--gloss` 是一个概念，逗号分隔的多个词是同一概念的备选，概念之间是 AND。排序、置信和片段都由 Rust 决定，没有 provider 参与，同一条命令可以复现同一个答案。
+
+```sh
+./prev rev idiom.mdx --gloss 穷 --gloss 迟钝 -n 5         # 文本输出
+./prev rev idiom.mdx --gloss 穷,困 --gloss 迟钝 --json    # 机器可读
+python3 tools/reverse_eval.py --binary ./prev --dict idiom.mdx
+```
+
+`reverse_eval.py` 有两种模式：
+
+- `--mode plan`：用例自带桥接词（穷 + 迟钝），衡量排序本身，与模型无关
+- `--mode describe`：只给问题，由服务端自己选词，这是端到端路径；另跑 3 条无反例
+
+基线（2026-12-01，`idiom.mdx` 85,812 词头，Windows release 产物）：
+
+| 模式 | Top1 | Top3 | 备注 |
+|---|---|---|---|
+| plan | 13/13 | 13/13 | 桥接词由人工给出；索引 3.0 s，单次查询 < 1 ms |
+| describe，DeepSeek-V4-Flash | 3/13 | 3/13 | 16 次调用无 provider 失败；反例 3/3 拒答 |
+| describe，DeepSeek-V4.1-Flash | 4/13 | 4/13 | 反例 2/3，N3 误报 |
+
+describe 的差距全部出在选词。模型给「智商/智力」，释义写「思想迟钝」；给「脾气/倔」，释义写「性格/耿直」。同一批用例换成正确桥接词就是 13/13，所以瓶颈是模型把问题翻译成释义用词的能力，不是召回和排序。
+
 ## 在 build 上运行
 
 ```sh
