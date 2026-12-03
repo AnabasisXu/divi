@@ -172,7 +172,8 @@ fn render_item(dict: &Dict, title: &str, body_html: &str) -> String {
     let body = rewrite_links(dict, &item_base, &res_base, body_html);
     ITEM_HTML
         .replace("{res}", &res_base)
-        .replace("{title}", title)
+        // The headword comes from the dictionary, so it is data like the body.
+        .replace("{title}", &escape_html(title))
         .replace("{attributes}", &body)
 }
 
@@ -1118,11 +1119,14 @@ fn item_digest(outcome: &aitools::Outcome) -> Value {
                 .take(20)
                 .enumerate()
                 .filter_map(|(at, row)| {
-                    let k_id = row.get("k_id").and_then(Value::as_u64)?;
+                    // Concept rows carry a word and a gloss but no entry id, and
+                    // an eval still needs to see them; only a row without a word
+                    // is unreadable.
+                    let word = row.get("word").and_then(Value::as_str)?;
                     Some(json!({
-                        "k_id": k_id,
-                        "word": row.get("word").and_then(Value::as_str).unwrap_or(""),
-                        "dict": row.get("dict").and_then(Value::as_u64),
+                        "k_id": row.get("k_id").cloned().unwrap_or(Value::Null),
+                        "word": word,
+                        "dict": row.get("dict").cloned().unwrap_or(Value::Null),
                         "rank": offset + at as u64 + 1,
                     }))
                 })
@@ -2239,6 +2243,18 @@ mod tests {
         })
     }
 
+    /// The headword is dictionary data. An entry titled `<b>x</b>` must show as
+    /// text, the same way the export path already escapes it.
+    #[test]
+    fn entry_title_is_escaped() {
+        let dicts = tiny();
+        let html = render_item(&dicts[0], "a<b>&", "<p>x</p>");
+        assert!(
+            html.contains(r#"<h1 id="headword">a&lt;b&gt;&amp;</h1>"#),
+            "{html}"
+        );
+    }
+
     #[test]
     fn rewrites_entry_links() {
         assert_eq!(
@@ -2671,5 +2687,24 @@ mod chat_tests {
         assert_eq!(digest["items"][0]["rank"], 6);
         assert_eq!(digest["items"][0]["k_id"], 1);
         assert_eq!(digest["items"][19]["k_id"], 20);
+
+        // Concept rows have no entry id; dropping them hid every reverse lookup
+        // from the eval log.
+        let concept = aitools::Outcome {
+            ok: true,
+            result: json!({"ok": true, "data": {
+                "items": [
+                    {"word": "人穷嘴碎", "gloss": "穷人话多"},
+                    {"word": "穷而后工", "gloss": "越穷越会写"},
+                ],
+                "total": 2,
+            }}),
+            summary: String::new(),
+            citations: Vec::new(),
+        };
+        let digest = item_digest(&concept);
+        assert_eq!(digest["items"].as_array().unwrap().len(), 2);
+        assert_eq!(digest["items"][0]["word"], "人穷嘴碎");
+        assert_eq!(digest["items"][0]["k_id"], Value::Null);
     }
 }

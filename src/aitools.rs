@@ -5,12 +5,13 @@
 //! the system prompt, and dictionary bodies never become instructions.
 
 use crate::ai::ToolCall;
+use crate::dict::Dict;
 use crate::mdict::title_case;
 use crate::text::{definition_region, is_cjk, snippet_at, strip_html, truncate};
 use crate::text::{SNIPPET_CHARS, SNIPPET_RADIUS};
-use crate::dict::Dict;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Tool executions allowed per question. The loop is multi-round now, so the
@@ -43,6 +44,12 @@ const GLOSS_SCAN_LIMIT: usize = 5000;
 /// real dictionary measured (49k entries, 8.3M chars) needs ~5M, so this caps
 /// the worst case at roughly 100 MB instead of letting the process run out.
 const GLOSS_INDEX_MAX_POSTINGS: usize = 24_000_000;
+/// Postings every index together may hold for the life of the process. The
+/// per-dictionary cap alone lets N large dictionaries asked at once multiply
+/// the memory ceiling by N.
+const GLOSS_TOTAL_POSTINGS: usize = 48_000_000;
+static GLOSS_POSTINGS: AtomicUsize = AtomicUsize::new(0);
+
 /// Rows a gloss search may return per page: alias headwords often duplicate one
 /// body, so a flat list needs more than the ten rows of a headword search.
 const GLOSS_ROWS: usize = 20;
@@ -522,6 +529,9 @@ impl GlossIndex {
     /// Decompression dominates the build, so k_ids are split across workers and
     /// the per-worker maps merge in range order.
     pub(crate) fn build(dict: &Dict) -> Option<GlossIndex> {
+        if GLOSS_POSTINGS.load(Ordering::Relaxed) >= GLOSS_TOTAL_POSTINGS {
+            return None;
+        }
         let started = std::time::Instant::now();
         let count = dict.mdx.count() as u32;
         let workers = std::thread::available_parallelism()
@@ -554,7 +564,19 @@ impl GlossIndex {
         let built = if within {
             let index = merge(parts);
             let total: usize = index.postings.values().map(Vec::len).sum();
-            (total <= GLOSS_INDEX_MAX_POSTINGS).then_some(index)
+            if total > GLOSS_INDEX_MAX_POSTINGS {
+                None
+            } else {
+                // Two builds can pass the check above together; the atomic add
+                // decides, and the loser frees its reservation.
+                let used = GLOSS_POSTINGS.fetch_add(total, Ordering::Relaxed);
+                if used + total > GLOSS_TOTAL_POSTINGS {
+                    GLOSS_POSTINGS.fetch_sub(total, Ordering::Relaxed);
+                    None
+                } else {
+                    Some(index)
+                }
+            }
         } else {
             None
         };
