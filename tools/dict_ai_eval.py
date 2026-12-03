@@ -7,9 +7,8 @@ printed or stored.
 
 Example:
   MOXUNA_API_KEY=... python3 tools/dict_ai_eval.py \
-    --binary /root/work/deploy/prev-bin \
-    --dicts /data/corpus/dicts/idioms \
-            /data/corpus/dicts/profanity \
+    --binary /data/work/work-rev/target/release/prev \
+    --dicts /data/corpus/dicts/idiom \
             /data/corpus/dicts/machine-translate \
     --url https://jpn.cdn.moxuna.com/v1/chat/completions \
     --model deepseek-v4.1-flash --key-env MOXUNA_API_KEY
@@ -50,6 +49,14 @@ CASES = [
         "q": "一鸣惊人怎么用",
         "cite": "成语词典",
         "contains": ["惊人"],
+    },
+    {
+        "q": "贫穷的诗人会写得更好",
+        "contains": ["穷而后工"],
+    },
+    {
+        "q": "一个人再能干，没人配合也办不成事",
+        "contains": ["孤掌难鸣"],
     },
     {
         "q": "亡羊补牢的英文",

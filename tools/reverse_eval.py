@@ -80,10 +80,26 @@ def main():
     parser.add_argument("--ai-config", help="env-style file with PREV_AI_*")
     parser.add_argument("--limit", type=int, default=5)
     parser.add_argument("--json", help="write the rows here")
+    parser.add_argument("--cases", help="JSON file with positive/negative cases")
+    parser.add_argument("--max-cases", type=int, default=0, help="stop after N positives")
     args = parser.parse_args()
 
+    cases = CASES
+    negatives_def = NEGATIVE
+    if args.cases:
+        if args.mode != "describe":
+            parser.error("--cases measures the end-to-end path; use --mode describe")
+        payload = json.load(open(args.cases, encoding="utf-8"))
+        cases = [
+            (row["id"], [], [], row["expect"], row["prompt"])
+            for row in payload["positive"]
+        ]
+        if args.max_cases:
+            cases = cases[: args.max_cases]
+            negatives_def = [("N1", row["prompt"]) for row in payload.get("negative", [])][:3]
+
     rows = []
-    for case, first, second, target, question in CASES:
+    for case, first, second, target, question in cases:
         answer = (
             run_describe(args, question)
             if args.mode == "describe"
@@ -114,7 +130,7 @@ def main():
 
     negatives = []
     if args.mode == "describe":
-        for case, question in NEGATIVE:
+        for case, question in negatives_def:
             answer = run_describe(args, question)
             passed = not answer["complete"] or not answer["items"]
             negatives.append({"case": case, "passed": passed, "plan": answer.get("plan")})
