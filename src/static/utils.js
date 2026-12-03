@@ -889,6 +889,10 @@ function ai_http_message(status) {
 }
 
 function ai_open(focus) {
+    // Opening the panel starts a new conversation. What was on screen is
+    // flushed to the chat log first, so the history list keeps it; reopening
+    // never resumes it.
+    if (!state.ai.open) ai_fresh();
     state.ai.open = true;
     document.body.classList.add('ai-open');
     els.aiBtn.setAttribute('aria-expanded', 'true');
@@ -927,12 +931,18 @@ function ai_reset() {
 // every past conversation and is the only thing the history list reads.
 function ai_new_chat() {
     ai_abort();
+    ai_fresh();
+    ai_open(true);
+}
+
+// Flush what the panel shows, empty it, and detach it from the stored session
+// so the next message opens a new one.
+function ai_fresh() {
     ai_save_now();      // flush the tail of the conversation being left
     ai_reset();
     var log = ailog_load();
     log.active = '';
     ailog_save(log);
-    ai_open(true);
 }
 
 // ---------------------------------------------------------------- chat log
@@ -1129,34 +1139,6 @@ function ai_restore_message(m) {
     el.appendChild(text);
     el.appendChild(cites);
     els.aiLog.appendChild(el);
-}
-
-// Reopen the most recently used session; an empty log renders the empty state.
-function ai_restore() {
-    ai_abort();
-    state.ai.messages = [];
-    state.ai.citations = [];
-    aiRefs = null;
-    els.aiLog.textContent = '';
-    aiRecall = -1;
-    aiDraft = null;
-    var log = ailog_load();
-    var s = null;
-    for (var i = 0; i < log.sessions.length; i++) {
-        if (!s || log.sessions[i].at > s.at) s = log.sessions[i];
-    }
-    if (s) {
-        log.active = s.id;
-        s.messages.slice(-AI_MESSAGES_MAX).forEach(function (m) {
-            var copy = ai_plain_message(m);
-            ai_restore_message(copy);
-            state.ai.messages.push(copy);
-        });
-        ailog_save(log);
-    }
-    if (!state.ai.messages.length) ai_render_empty();
-    ai_set_status('idle');
-    ai_scroll(true);
 }
 
 function ai_autosize() {
@@ -2221,10 +2203,8 @@ window.addEventListener('DOMContentLoaded', function () {
     bind_dict_picker();
     bind_ws();
     load_status();
-    // The chat panel is a permanent third column: open from the start, but do
-    // not steal the initial focus from the search box.
-    ai_restore();
-    ai_open(false);
+    // The AI panel stays closed until the user opens it, and every open starts
+    // a new conversation, so nothing is restored into it at startup.
     window.addEventListener('beforeunload', ai_save_now);
     // GoldenDict-style: the whole headword list is browsable before typing.
     search('');
