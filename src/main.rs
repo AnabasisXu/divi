@@ -937,15 +937,37 @@ fn tool_arguments(args: &Value) -> String {
     }
 }
 
+/// Send each cited entry once, in first-seen order.
+fn send_citations(citations: &[Citation], tx: &mpsc::UnboundedSender<ChatMsg>) -> bool {
+    let mut seen: Vec<(usize, u32)> = Vec::new();
+    for citation in citations {
+        if seen.contains(&(citation.dict, citation.k_id)) {
+            continue;
+        }
+        seen.push((citation.dict, citation.k_id));
+        if tx
+            .send(ChatMsg::Citation(Citation {
+                dict: citation.dict,
+                k_id: citation.k_id,
+                word: citation.word.clone(),
+                name: citation.name.clone(),
+            }))
+            .is_err()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn send(tx: &mpsc::UnboundedSender<ChatMsg>, msg: ChatMsg) -> bool {
     tx.send(msg).is_ok()
 }
 
-/// Blocking chat loop: one non-streaming call, at most one round of read-only
-/// tools, then one streaming answer. Two provider calls at most.
-/// Tool rounds per question: one is the old contract, the second lets the
-/// model retry a search with different words before it has to answer.
-const MAX_TOOL_ROUNDS: usize = 2;
+/// Blocking chat loop: the first round must call a tool, later rounds are the
+/// model's own correction loop, and the answer streams once it stops asking.
+/// Bounded so a confused model cannot burn the provider budget.
+const MAX_TOOL_ROUNDS: usize = 4;
 
 fn run_chat(
     cfg: AiConfig,
@@ -954,7 +976,7 @@ fn run_chat(
     tx: mpsc::UnboundedSender<ChatMsg>,
 ) {
     let started = std::time::Instant::now();
-    let tools = aitools::schemas();
+    let tools = aitools::schemas(dicts);
     let mut messages = chat_messages(dicts, &input);
     let mut rounds = 0usize;
     let mut executed = 0usize;
@@ -964,11 +986,10 @@ fn run_chat(
     let mut ready = false;
 
     loop {
-        // The first round must call a tool; later rounds may call again with
-        // better words, which is what "retry with a shorter term" needs.
-        // Every tool round forces a call: a retry that may answer instead of
-        // searching is the bug this loop exists to prevent.
-        let choice = "required";
+        // Round one must call a tool: answering from memory is the failure this
+        // loop exists to prevent. After that `auto` lets the model decide when
+        // it has enough, so a correction round can also end in an answer.
+        let choice = if rounds == 0 { "required" } else { "auto" };
         let call_started = std::time::Instant::now();
         let reply = match ai::chat_mode(&cfg, &messages, &tools, choice) {
             Ok(reply) => reply,
@@ -1002,6 +1023,13 @@ fn run_chat(
         if reply.tool_calls.is_empty() {
             // This round already holds the answer; no streaming call needed.
             if !reply.content.is_empty() {
+                if executed > 0 {
+                    // A draft from a tool round arrives complete. Hand it back
+                    // as context and let the streaming turn speak it, so the
+                    // reader sees text appear instead of one blob.
+                    messages.push(json!({"role": "assistant", "content": reply.content}));
+                    break;
+                }
                 if ttft_ms.is_none() {
                     ttft_ms = Some(started.elapsed().as_millis() as u64);
                 }
@@ -1009,6 +1037,7 @@ fn run_chat(
                     return;
                 }
             }
+            let _ = send_citations(&citations, &tx);
             let total_ms = started.elapsed().as_millis() as u64;
             let _ = send(&tx, ChatMsg::Done(json!({
                 "rounds": rounds,
@@ -1068,10 +1097,16 @@ fn run_chat(
 
         let mut searched = false;
         let mut hit = false;
+        let mut recap: Vec<String> = Vec::new();
         for (call, (outcome, took)) in calls.iter().zip(outcomes) {
+            recap.push(format!(
+                "{} → {}",
+                call_term(&call.args).unwrap_or_else(|| call.name.clone()),
+                outcome.summary
+            ));
             if matches!(
                 call.name.as_str(),
-                "search_glosses" | "search_words" | "search_entries" | "lookup_concept" | "lookup_word" | "get_entry"
+                "search_glosses" | "search_words" | "search_entries" | "lookup_concept" | "lookup_word" | "get_entry" | "reverse_lookup"
             ) {
                 searched = true;
                 if outcome.found() {
@@ -1110,24 +1145,28 @@ fn run_chat(
             citations.extend(outcome.citations);
         }
         executed += calls.len();
-        // Retry only when every search in this round missed: a hit is already
-        // enough for the answer, and utility calls are not misses.
-        let retry = searched && !hit && rounds < MAX_TOOL_ROUNDS && executed < aitools::MAX_TOOL_CALLS;
+        let more = searched && rounds < MAX_TOOL_ROUNDS && executed < aitools::MAX_TOOL_CALLS;
         ai::log_line(&format!(
-            "round n={rounds} executed={executed} searched={searched} hit={hit} retry={retry}"
+            "round n={rounds} executed={executed} searched={searched} hit={hit} more={more}"
         ));
-        if !retry {
+        if !more {
             break;
         }
-        // Name the dead terms in the retry turn. Without this the model repeats
-        // the same words and the second round is wasted.
-        messages.push(json!({
-            "role": "user",
-            "content": format!(
-                "上一轮检索全部 0 条：{}。请换一个更短或同义的关键词再调用工具，不要重复这些词。",
+        // Hand the round back as a short recap. A dead term has to be replaced,
+        // a broad hit has to be narrowed, and repeating the same query is a
+        // wasted round: all three are cheaper to say than to rediscover.
+        let hint = if searched && !hit {
+            format!(
+                "上一轮检索全部 0 条：{}。换一个更短或同义的关键词，不要重复这些词。",
                 missed.join("、")
-            ),
-        }));
+            )
+        } else {
+            format!(
+                "上一轮：{}。若最贴切的词头还没出现，不要重复同样的检索：给 search_glosses 加 also 收窄，或用 reverse_lookup 把概念分组求交。",
+                recap.iter().take(4).cloned().collect::<Vec<_>>().join("；")
+            )
+        };
+        messages.push(json!({"role": "user", "content": hint}));
     }
 
     // Final turn: the tool rounds are over. Say so explicitly, because a model
@@ -2618,14 +2657,15 @@ mod chat_tests {
                 "name": "search_words", "arguments": "{\"query\":\"qqq\"}"}}]
         }}]});
         let answer = format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            json!({"choices": [{"delta": {"content": "没找到"}}]})
+            "{}",
+            json!({"choices": [{"message": {"content": "没找到"}}]})
         )
         .into_bytes();
         let (url, seen, server) = stub(vec![
             ("application/json", miss.to_string().into_bytes()),
             ("application/json", retry.to_string().into_bytes()),
-            ("text/event-stream", answer.to_vec()),
+            ("application/json", answer),
+            ("text/event-stream", format!("data: {}", json!({"choices": [{"delta": {"content": "没找到"}}]})).into_bytes()),
         ]);
         let (tx, mut rx) = mpsc::unbounded_channel();
         run_chat(config(url), &[], input("查个不存在的词"), tx);
@@ -2633,18 +2673,23 @@ mod chat_tests {
         let (kinds, deltas, done) = drain(&mut rx);
         assert_eq!(kinds, vec!["status", "tool", "tool", "delta", "done"]);
         assert_eq!(deltas, vec!["没找到".to_string()]);
-        assert_eq!(done["rounds"], 3);
+        assert_eq!(done["rounds"], 4);
         assert_eq!(done["tool_calls"], 2);
 
         let seen = seen.lock().unwrap();
-        assert_eq!(seen.len(), 3);
+        assert_eq!(seen.len(), 4);
         let retry_body: Value = serde_json::from_str(&seen[1]).unwrap();
-        assert_eq!(retry_body["tool_choice"], "required");
+        assert_eq!(retry_body["tool_choice"], "auto");
         let last = retry_body["messages"].as_array().unwrap().last().unwrap();
         assert!(last["content"].as_str().unwrap().contains("zzz"), "{last}");
-        let final_body: Value = serde_json::from_str(&seen[2]).unwrap();
-        assert_eq!(final_body["tool_choice"], "none");
-        assert_eq!(final_body["stream"], true);
+        let answer_body: Value = serde_json::from_str(&seen[2]).unwrap();
+        assert_eq!(answer_body["tool_choice"], "auto");
+        assert_eq!(answer_body["stream"], false);
+        let last = answer_body["messages"].as_array().unwrap().last().unwrap();
+        assert!(last["content"].as_str().unwrap().contains("qqq"), "{last}");
+        let stream_body: Value = serde_json::from_str(&seen[3]).unwrap();
+        assert_eq!(stream_body["tool_choice"], "none");
+        assert_eq!(stream_body["stream"], true);
     }
 
     #[test]

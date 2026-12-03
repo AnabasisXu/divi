@@ -11,8 +11,9 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Fixed by the contract: six executions per conversation.
-pub(crate) const MAX_TOOL_CALLS: usize = 6;
+/// Tool executions allowed per question. The loop is multi-round now, so the
+/// budget has to cover a correction round, not just one blind query.
+pub(crate) const MAX_TOOL_CALLS: usize = 10;
 /// Entry text is cut here before it reaches the provider.
 pub(crate) const ENTRY_CHARS: usize = 1200;
 const MAX_ROWS: usize = 10;
@@ -82,8 +83,10 @@ const BASE_PROMPT: &str = "你是双语词典助手。
 用户用中文提问时，用中文词查正文，不要先把问题翻译成英文再查词头。
 search_words 只返回词头，不含释义；回答词义、因果或关系问题前，必须用 search_glosses 或 get_entry 拿到正文。
 工具没有返回正文时，只能说词典未收录，不得用常识、翻译或一般知识作答。
-名字含「反查」的词典条目是「概念 → 成语清单」。系统提示里已经列出词典 id 与名称，首轮直接调用业务工具，不要用 list_dictionaries 占掉唯一的工具轮；lookup_concept 的 dict 可省略，省略时自动找有该概念的反查词典；用户问「X 和 Y 的关联」「和 X 有关的成语」时，直接对名字含「反查」的那本调用 lookup_concept 查 X，把 Y 放进 also 求交集；这比用 search_glosses 猜词可靠，猜不到词时才退回 search_glosses。
-可用工具只有 list_dictionaries、search_words、search_entries、search_glosses、get_entry、lookup_word、lookup_concept。不要发明工具名，也不要把工具调用写在回答正文里。
+用户问「X 和 Y 的关联」「和 X 有关的成语」时，用 reverse_lookup 把 X 与 Y 各放一组求交；这比逐个猜字可靠，猜不到词时才退回 search_glosses。
+用户用一句话描述一个意思、一种关系或一个场景，而不是点名某个词时（例如「贫穷的诗人会写得更好」「越迁就他越过分」），优先用 reverse_lookup：把这句话拆成概念组，同一概念的同义词放进同一组（穷/贫/困 一组，诗/文/文章 一组），组与组之间表示「必须同时满足」。服务端按覆盖了多少组来排序，一次分组比逐个猜字符可靠。
+一轮检索不够时可以继续调用工具：先看上一轮的命中与 related，再决定是换更短的词、给 search_glosses 加 also、还是改用 reverse_lookup 分组。不要重复已经用过的检索词。
+可用工具只有 list_dictionaries、search_words、search_entries、search_glosses、reverse_lookup、get_entry、lookup_word、lookup_concept。不要发明工具名，也不要把工具调用写在回答正文里。
 list_dictionaries 只用来确认有哪些词典，不能拿它代替查词：涉及词条内容的问题，必须先查词条再回答，不能凭记忆作答。
 回答先给结论，再给必要解释。";
 
@@ -99,6 +102,11 @@ pub(crate) fn system_prompt(dicts: &[Arc<Dict>], active: Option<&ActiveRef>) -> 
             dict.name,
             dict.mdx.count()
         ));
+    }
+    if dicts.iter().any(|dict| dict.name.contains("反查")) {
+        prompt.push_str(
+            "\n名字含「反查」的词典条目是「概念 → 成语清单」：用户问「和 X 有关的成语」时，直接对它调用 lookup_concept 查 X，把 Y 放进 also。\n",
+        );
     }
     if let Some(active) = active {
         if let Some((word, name, text)) = active_entry(dicts, active) {
@@ -176,8 +184,8 @@ impl Outcome {
 }
 
 /// The frozen tool list from the design contract.
-pub(crate) fn schemas() -> Value {
-    json!([
+pub(crate) fn schemas(dicts: &[Arc<Dict>]) -> Value {
+    let list = json!([
         {"type": "function", "function": {
             "name": "list_dictionaries",
             "description": "List loaded dictionaries. The system prompt already lists them; only call this when the ids look stale, never as a first step.",
@@ -224,6 +232,17 @@ pub(crate) fn schemas() -> Value {
             }, "required": ["concept"], "additionalProperties": false}
         }},
         {"type": "function", "function": {
+            "name": "reverse_lookup",
+            "description": "Use when the user describes a meaning, a relation or a scene instead of naming an entry. Split the question into concept groups: terms in one group are synonyms (OR), groups must all be satisfied (AND). The server ranks entries by how many groups they cover, so several synonyms per concept beats one guessed word. Returns the closest entries with their gloss.",
+            "parameters": {"type": "object", "properties": {
+                "groups": {"type": "array", "minItems": 1, "maxItems": 4,
+                           "items": {"type": "array", "minItems": 1, "maxItems": 6,
+                                     "items": {"type": "string"}}},
+                "head_terms": {"type": "array", "maxItems": 4, "items": {"type": "string"}},
+                "dict": {"type": "integer"}
+            }, "required": ["groups"], "additionalProperties": false}
+        }},
+        {"type": "function", "function": {
             "name": "get_entry",
             "description": "Read one entry body as plain text, truncated to 1200 characters.",
             "parameters": {"type": "object", "properties": {
@@ -239,7 +258,18 @@ pub(crate) fn schemas() -> Value {
                 "dict": {"type": "integer"}
             }, "required": ["word"], "additionalProperties": false}
         }}
-    ])
+    ]);
+    // The concept tool can only fail without a 反查 dictionary loaded, and a
+    // failing tool burns a round the model could have spent narrowing.
+    let concept = dicts.iter().any(|dict| dict.name.contains("反查"));
+    Value::Array(
+        list.as_array()
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|tool| concept || tool["function"]["name"] != "lookup_concept")
+            .collect(),
+    )
 }
 
 /// Run one call. Read-only and cheap enough for the blocking pool; the chat
@@ -250,6 +280,7 @@ pub(crate) fn execute(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
         "search_words" => search(dicts, call),
         "search_entries" => search_entries(dicts, call),
         "search_glosses" => search_glosses(dicts, call),
+        "reverse_lookup" => reverse(dicts, call),
         "lookup_concept" => lookup_concept(dicts, call),
         "get_entry" => get(dicts, call),
         "lookup_word" => lookup(dicts, call),
@@ -834,14 +865,19 @@ fn search_glosses(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
         });
     }
     let more = total > offset + limit;
+    // A single term that fills a whole page hides the answer deeper in the
+    // list (穷 has 447 hits, 穷而后工 is #130). Say so, so the next round
+    // narrows instead of repeating the same query.
+    let broad = indexed && terms.len() == 1 && total > limit;
     let summary = if indexed {
         if total == 0 {
             format!("释义含 {label}：0 条（已索引整本 {scanned} 条）")
         } else {
             format!(
-                "释义含 {label}：命中 {total} 条，显示 {} 条，索引 {scanned} 条{}",
+                "释义含 {label}：命中 {total} 条，显示 {} 条，索引 {scanned} 条{}{}",
                 items.len(),
-                if more { "，还有更多" } else { "" }
+                if more { "，还有更多" } else { "" },
+                if broad { "（命中过宽：加 also 收窄，或用 reverse_lookup 分组求交）" } else { "" }
             )
         }
     } else {
@@ -1114,7 +1150,109 @@ fn lookup(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
     )
 }
 
-/// The word as given plus the three common case shapes, without repeats.
+/// Reverse lookup by concept groups: the model names what the user means,
+/// the deterministic ranker decides which entry covers it. This is the path
+/// for descriptions that share no exact substring with any definition
+/// ("贫穷的诗人会写得更好" -> 穷而后工), where a substring search has to
+/// guess words and usually guesses wrong.
+fn reverse(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
+    use crate::reverse::{Lookup, QueryPlan};
+
+    let Some(groups) = call.args.get("groups").and_then(Value::as_array) else {
+        return Outcome::error("groups is required: an array of term arrays, one per concept");
+    };
+    let mut gloss_groups: Vec<Vec<String>> = Vec::new();
+    for group in groups.iter().take(4) {
+        let terms: Vec<String> = match group {
+            Value::Array(items) => items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|term| !term.is_empty() && term.chars().count() <= 12)
+                .map(str::to_string)
+                .collect(),
+            Value::String(one) => vec![one.trim().to_string()]
+                .into_iter()
+                .filter(|term| !term.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !terms.is_empty() {
+            gloss_groups.push(terms);
+        }
+    }
+    if gloss_groups.is_empty() {
+        return Outcome::error("groups had no usable term");
+    }
+    let head_terms: Vec<String> = call
+        .args
+        .get("head_terms")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|term| !term.is_empty())
+                .take(4)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let total_groups = gloss_groups.len();
+    let plan = QueryPlan {
+        head_terms,
+        gloss_groups,
+    };
+    let hits = match crate::reverse::reverse_lookup(dicts, &plan) {
+        Lookup::Answer(hit) => vec![hit],
+        Lookup::Shortlist(hits) => hits,
+    };
+    if hits.is_empty() {
+        return Outcome::ok(
+            json!({"items": [], "total": 0, "groups": total_groups}),
+            format!("反查：{total_groups} 组概念没有任何条目同时满足"),
+        );
+    }
+    let mut items = Vec::with_capacity(hits.len());
+    let mut citations = Vec::new();
+    let mut heads = Vec::new();
+    for hit in &hits {
+        let name = dicts
+            .get(hit.dict)
+            .map(|dict| dict.name.clone())
+            .unwrap_or_default();
+        let coverage = hit.groups_hit.iter().filter(|covered| **covered).count();
+        let snippet: String = hit.body.chars().take(160).collect();
+        items.push(json!({
+            "dict": hit.dict,
+            "name": name,
+            "k_id": hit.k_id,
+            "word": hit.head,
+            "snippet": snippet,
+            "coverage": coverage,
+            "groups": total_groups,
+        }));
+        heads.push(hit.head.clone());
+        citations.push(Citation {
+            dict: hit.dict,
+            k_id: hit.k_id,
+            word: hit.head.clone(),
+            name,
+        });
+    }
+    let total = hits.len();
+    let mut outcome = Outcome::ok(
+        json!({"items": items, "total": total, "groups": total_groups}),
+        format!(
+            "反查（{total_groups} 组）：{total} 条，最贴近 {}",
+            heads.iter().take(3).cloned().collect::<Vec<_>>().join("、")
+        ),
+    );
+    outcome.citations = citations;
+    outcome
+}
+
 /// Reverse lookup in a concept dictionary: the entry keyed by `concept` lists
 /// idioms, so two concepts can be intersected without the model guessing
 /// synonyms. Entries use 【…】 in one dictionary and [ … ] in another.
@@ -1531,7 +1669,7 @@ mod tests {
 
     #[test]
     fn schemas_match_the_contract() {
-        let schemas = schemas();
+        let schemas = schemas(&[]);
         let list = schemas.as_array().unwrap();
         let mut names: Vec<&str> = list
             .iter()
@@ -1551,8 +1689,8 @@ mod tests {
             vec![
                 "get_entry",
                 "list_dictionaries",
-                "lookup_concept",
                 "lookup_word",
+                "reverse_lookup",
                 "search_entries",
                 "search_glosses",
                 "search_words"

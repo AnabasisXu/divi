@@ -209,10 +209,27 @@ pub(crate) fn rank(hits: &mut [Hit], plan: &QueryPlan) {
             .cmp(&b.listing)
             .then_with(|| b.coverage().cmp(&a.coverage()))
             .then_with(|| b.head_hits.cmp(&a.head_hits))
+            .then_with(|| weight(b, plan).cmp(&weight(a, plan)))
             .then_with(|| span(a, plan).cmp(&span(b, plan)))
             .then_with(|| a.body.chars().count().cmp(&b.body.chars().count()))
             .then_with(|| a.k_id.cmp(&b.k_id))
     });
+}
+
+/// Specificity: the longest matching term per group, summed. Two characters of
+/// 诗文 say more than 文 inside 文辞, which is why a pure character-distance
+/// ranking put 辞穷理尽 ahead of 穷而后工.
+fn weight(hit: &Hit, plan: &QueryPlan) -> usize {
+    plan.gloss_groups
+        .iter()
+        .filter_map(|group| {
+            group
+                .iter()
+                .filter(|term| hit.body.contains(term.as_str()))
+                .map(|term| term.chars().count())
+                .max()
+        })
+        .sum()
 }
 
 /// Smallest distance, in characters, between terms of two different groups.
