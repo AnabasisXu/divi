@@ -49,7 +49,13 @@ impl Hit {
     /// Specificity. One two-character term says more than two single
     /// characters, which is what keeps 诗文 ahead of 文 in 文辞.
     fn weight(&self) -> usize {
-        self.matched.iter().map(|term| term.chars().count()).sum()
+        self.matched
+            .iter()
+            .map(|term| match term.chars().count() {
+                0 | 1 => 0,
+                n => n,
+            })
+            .sum()
     }
 
     fn complete(&self, groups: usize) -> bool {
@@ -101,23 +107,19 @@ pub(crate) fn search(dicts: &[Arc<Dict>], plan: &Plan, limit: usize) -> Answer {
                 // false, so nothing pretends the plan was met.
                 ids = closest(index.postings(), &plan.groups);
             }
-            for k_id in ids.into_iter().take(MAX_VERIFIED) {
-                let (Some(body), Ok(Some(word))) = (gloss_body(dict, k_id), dict.mdx.word(k_id))
-                else {
-                    continue;
-                };
-                verified += 1;
-                if lists_entries(&body) {
-                    continue;
+            let mut read = read_ids(dict, &ids, plan, &mut verified);
+            if read.iter().all(|hit| hit.matched.iter().all(String::is_empty)) {
+                // Character-level recall can land on an entry that holds the
+                // letters but none of the terms (a cross-reference or a listing
+                // page). That is not evidence, and returning it would hide the
+                // closest entries behind an empty answer.
+                let fallback = closest(index.postings(), &plan.groups);
+                let again = read_ids(dict, &fallback, plan, &mut verified);
+                if !again.is_empty() {
+                    read = again;
                 }
-                hits.push(Hit {
-                    dict: dict.id,
-                    k_id,
-                    word: word.to_string(),
-                    matched: match_groups(&body, &plan.groups),
-                    body,
-                });
             }
+            hits.extend(read);
         }
     }
     // A partial answer only appears when nothing covers the whole plan; mixing
@@ -158,6 +160,28 @@ fn recall(postings: &HashMap<char, Vec<u32>>, groups: &[Vec<String>]) -> Vec<u32
         }
     }
     ids.unwrap_or_default()
+}
+
+/// Read the candidate bodies and keep the ones that carry a plan term.
+fn read_ids(dict: &Dict, ids: &[u32], plan: &Plan, verified: &mut usize) -> Vec<Hit> {
+    let mut out = Vec::new();
+    for &k_id in ids.iter().take(MAX_VERIFIED) {
+        let (Some(body), Ok(Some(word))) = (gloss_body(dict, k_id), dict.mdx.word(k_id)) else {
+            continue;
+        };
+        *verified += 1;
+        if lists_entries(&body) {
+            continue;
+        }
+        out.push(Hit {
+            dict: dict.id,
+            k_id,
+            word: word.to_string(),
+            matched: match_groups(&body, &plan.groups),
+            body,
+        });
+    }
+    out
 }
 
 /// Every entry holding at least one term of the group.

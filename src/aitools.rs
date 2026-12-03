@@ -1151,6 +1151,18 @@ fn lookup(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
     )
 }
 
+/// Trim, drop blanks and over-long entries, and keep order without repeats.
+fn push_term(terms: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 12 {
+        return;
+    }
+    if terms.iter().any(|seen| seen == trimmed) {
+        return;
+    }
+    terms.push(trimmed.to_string());
+}
+
 /// Reverse lookup by concept groups: the model names what the user means,
 /// the deterministic ranker decides which entry covers it. This is the path
 /// for descriptions that share no exact substring with any definition
@@ -1164,20 +1176,26 @@ fn reverse(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
     };
     let mut gloss_groups: Vec<Vec<String>> = Vec::new();
     for group in groups.iter().take(4) {
-        let terms: Vec<String> = match group {
-            Value::Array(items) => items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|term| !term.is_empty() && term.chars().count() <= 12)
-                .map(str::to_string)
-                .collect(),
-            Value::String(one) => vec![one.trim().to_string()]
-                .into_iter()
-                .filter(|term| !term.is_empty())
-                .collect(),
-            _ => Vec::new(),
+        let source: Vec<&Value> = match group {
+            Value::Array(items) => items.iter().collect(),
+            other => vec![other],
         };
+        let mut terms: Vec<String> = Vec::new();
+        for item in source {
+            match item {
+                Value::String(one) => push_term(&mut terms, one),
+                // Models wrap a term as {"B":"穷","content":"苦"} often enough
+                // that dropping the whole group throws away a usable round.
+                Value::Object(map) => {
+                    for value in map.values() {
+                        if let Value::String(one) = value {
+                            push_term(&mut terms, one);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         if !terms.is_empty() {
             gloss_groups.push(terms);
         }
@@ -1666,6 +1684,21 @@ mod tests {
     }
 
     #[test]
+    /// A model may wrap a term as {"B":"穷","content":"苦"}; that must still
+    /// produce a plan instead of an error that wastes the round.
+    #[test]
+    fn reverse_accepts_object_terms() {
+        let outcome = execute(
+            &[],
+            &call(
+                "reverse_lookup",
+                json!({"groups": [[{"B": "穷", "content": "苦"}], "诗"]}),
+            ),
+        );
+        assert!(outcome.ok, "{}", outcome.summary);
+        assert_eq!(outcome.result["data"]["total"], 0);
+    }
+
     fn schemas_match_the_contract() {
         let schemas = schemas(&[]);
         let list = schemas.as_array().unwrap();
