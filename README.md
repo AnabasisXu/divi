@@ -74,7 +74,7 @@ prev rev idiom.mdx --gloss 穷 --gloss 迟钝 -n 5
 `--describe` 把一句话交给服务端拆成检索词：配了 `PREV_AI_*` 就调一次模型，失败或没配时退回本地切分。计划会原样打印，所以「选词错了」和「排序错了」能直接分开看。
 
 ```sh
-prev rev idiom.mdx --describe "关于贫穷降低智商的成语" --ai-config divi-work.env
+prev rev idiom.mdx --describe "关于贫穷降低智商的成语" --ai-config prev.env
 # prev: plan model: 穷/贫困 + 愚/笨 (head 穷)
 # prev: 4 hit(s) after reading 4 bodies, 2 groups, 2 ms
 # 1. 反裘负薪  [idiom]
@@ -154,17 +154,17 @@ prev rev idiom.mdx --describe "关于贫穷降低智商的成语" --ai-config di
 复制模板，改 URL、模型和密钥来源：
 
 ```sh
-cp divi-work.env.example divi-work.env
-prev dictionary.mdx --ai-config divi-work.env
+cp prev.env.example prev.env
+prev dictionary.mdx --ai-config prev.env
 ```
 
 模板在仓库根目录：
 
 ```
-divi-work.env.example
+prev.env.example
 ```
 
-文件是 `KEY=VALUE` 形式，空行和整行 `#` 注释会被忽略。`${NAME}` 由 divi-work 自己从环境变量展开；变量不存在时按空值处理，因此密钥可以不写进文件。systemd 的 `EnvironmentFile=` 和 docker 的 `--env-file` 不会展开这个写法，必须让 divi-work 自己读 `--ai-config`：
+文件是 `KEY=VALUE` 形式，空行和整行 `#` 注释会被忽略。`${NAME}` 由 prev 自己从环境变量展开；变量不存在时按空值处理，因此密钥可以不写进文件。systemd 的 `EnvironmentFile=` 和 docker 的 `--env-file` 不会展开这个写法，必须让 prev 自己读 `--ai-config`：
 
 ```sh
 export MOXUNA_API_KEY=sk-...
@@ -174,7 +174,7 @@ PREV_AI_KEY=${MOXUNA_API_KEY}
 不传 `--ai-config` 时，启动会依次找：
 
 1. 环境变量 `PREV_AI_CONFIG` 指向的文件
-2. 当前目录的 `divi-work.env`
+2. 当前目录的 `prev.env`
 3. `%APPDATA%\prev\ai.env`，或 `$XDG_CONFIG_HOME/prev/ai.env`
 
 真实 `PREV_AI_*` 环境变量会覆盖文件里的同名项，方便容器或 systemd 临时改配置。
@@ -217,7 +217,7 @@ AI 查释义走 `search_glosses`，每本词典第一次调用时建一张「字
 
 `search_glosses` 还接受 `also` 数组，要求多个词同时出现在同一释义里，例如 `text=穷`、`also=[说话]`，一次求出交集，省掉两轮搜索后模型自己比对。
 
-`PREV_AI_TIMEOUT` 设单轮 provider 超时秒数，默认 120，范围 5 到 600。连接类错误自动重试一次，超时不重试。每次调用追加一行日志到 `%APPDATA%\prev\divi-work.log`（POSIX 是 `$XDG_STATE_HOME/prev/divi-work.log`），可用 `PREV_AI_LOG` 指定路径：
+`PREV_AI_TIMEOUT` 设单轮 provider 超时秒数，默认 120，范围 5 到 600。连接类错误自动重试一次，超时不重试。每次调用追加一行日志到 `%APPDATA%\prev\prev.log`（POSIX 是 `$XDG_STATE_HOME/prev/prev.log`），可用 `PREV_AI_LOG` 指定路径：
 
 ```
 ts=1796044586 chat round=1 choice=required calls=1 ms=2111
@@ -237,7 +237,7 @@ ts=1796044569 done rounds=1 tools=2 ms=50884
 `反查成语典` 这类词典的条目按概念列成语。把它和主词典一起启动：
 
 ```sh
-prev main.mdx "00 反查/反查成语典/反查成语典.mdx" --ai-config divi-work.env
+prev main.mdx "00 反查/反查成语典/反查成语典.mdx" --ai-config prev.env
 ```
 
 模型用 `lookup_concept` 查它：`concept=贫穷`、`also=文学`，先按原词取条目求交，为空时再按「共享一个字的关键词」扩展，返回成语名和一句释义。实测「贫穷 ∩ 文学」得到 17 条，含 `穷而后工`。词典 id 按路径排序，`00 反查` 在前，通常是 0。

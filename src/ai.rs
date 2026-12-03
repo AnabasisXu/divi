@@ -523,7 +523,7 @@ fn log_path() -> Option<std::path::PathBuf> {
                 .ok()
                 .map(|home| std::path::PathBuf::from(home).join(".local").join("state"))
         })?;
-    Some(base.join("prev").join("divi-work.log"))
+    Some(base.join("prev").join("prev.log"))
 }
 
 fn append_log(line: &str) {

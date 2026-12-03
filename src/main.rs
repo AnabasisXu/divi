@@ -1959,13 +1959,13 @@ fn spawn_watcher(dirs: Vec<(PathBuf, Vec<usize>)>, tx: broadcast::Sender<String>
     });
 }
 
-/// Explicit PREV_AI_CONFIG wins, then ./divi-work.env, then the per-user config
+/// Explicit PREV_AI_CONFIG wins, then ./prev.env, then the per-user config
 /// directory used by dictionary groups.
 fn default_ai_config() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    let local = PathBuf::from("divi-work.env");
+    let local = PathBuf::from("prev.env");
     if local.is_file() {
         return Some(local);
     }
