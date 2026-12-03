@@ -12,8 +12,8 @@
 //! and either of those". The previous ranking used literal distances between
 //! characters instead, where 文 inside 文辞 counted the same as 诗文.
 
-use crate::aitools::{gloss_body, intersect};
 use crate::dict::Dict;
+use crate::gloss::{gloss_body, intersect};
 use crate::text::{is_cjk, snippet_at};
 use std::cmp::Ordering;
 use std::collections::HashMap;

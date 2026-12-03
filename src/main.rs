@@ -10,6 +10,7 @@ mod ai;
 mod aitools;
 mod chat;
 mod dict;
+mod gloss;
 mod log;
 mod mdict;
 mod plan;

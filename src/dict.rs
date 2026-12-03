@@ -4,7 +4,7 @@
 //! The web layer, the tool layer, `reverse` and `plan` all take `&Dict`; none of
 //! them owns it. Keeping the caches here means a cache policy has one home.
 
-use crate::aitools::GlossIndex;
+use crate::gloss::GlossIndex;
 use crate::mdict::{load_resources, norm_res, Mdx, Resources};
 use std::ffi::OsStr;
 use std::fs;
