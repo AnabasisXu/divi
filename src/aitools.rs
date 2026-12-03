@@ -1135,7 +1135,6 @@ fn arg_u64(call: &ToolCall, key: &str) -> Option<u64> {
 mod tests {
     use super::*;
 
-    #[test]
     /// A model may wrap a term as {"B":"穷","content":"苦"}; that must still
     /// produce a plan instead of an error that wastes the round.
     #[test]
@@ -1151,6 +1150,7 @@ mod tests {
         assert_eq!(outcome.result["data"]["total"], 0);
     }
 
+    #[test]
     fn schemas_match_the_contract() {
         let schemas = schemas(&[]);
         let list = schemas.as_array().unwrap();

@@ -267,11 +267,6 @@ fn post(cfg: &AiConfig, body: &str, accept: &str, timeout: Duration) -> Result<u
     Ok(response.into_body())
 }
 
-/// One non-streaming call. Returns the assistant text and any tool calls.
-pub(crate) fn chat(cfg: &AiConfig, messages: &[Value], tools: &Value) -> Result<Reply, AiError> {
-    chat_mode(cfg, messages, tools, "required")
-}
-
 /// One non-streaming round with an explicit `tool_choice`: "required" for the
 /// first round, "auto" when the model may retry a search with other words.
 pub(crate) fn chat_mode(
