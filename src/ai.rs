@@ -160,7 +160,7 @@ impl AiConfig {
 /// ignored; an optional `export ` prefix and one pair of matching quotes are
 /// stripped; `${NAME}` is replaced from the environment (missing names become
 /// empty, so an unset key stays unconfigured).
-fn parse_env(text: &str) -> Vec<(String, String)> {
+pub(crate) fn parse_env(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();

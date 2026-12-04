@@ -961,7 +961,9 @@ fn help() -> ! {
          (POSIX: $XDG_CONFIG_HOME/prev/groups); one path per line, # comments,\n\
          relative paths resolve against the group file. -g repeats.\n\
          env: PREVIEW_BASE is the default when --base is absent; PREV_AI_CONFIG\n\
-         names a default AI config file; real PREV_AI_* variables override it"
+         names a default AI config file; real PREV_AI_* variables override it.\n\
+         PREV_DICTS is a path list of dictionaries or directories: the default\n\
+         when no <path> is given, and the search path for bare names"
     );
     std::process::exit(0);
 }
@@ -1169,6 +1171,50 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(child);
         }
     }
+}
+
+/// `PREV_DICTS` from the default config, then the explicit one, then the real
+/// environment. Dictionary paths are independent of which AI config is in use,
+/// so `--ai-config` must not erase them. The value is a platform path list of
+/// `.mdx` files or directories.
+fn configured_dicts(explicit: Option<&Path>, default: Option<&Path>) -> Vec<PathBuf> {
+    let mut raw: Option<String> = None;
+    for path in [default, explicit].into_iter().flatten() {
+        if let Ok(text) = fs::read_to_string(path) {
+            for (key, value) in ai::parse_env(&text) {
+                if key == "PREV_DICTS" {
+                    raw = Some(value);
+                }
+            }
+        }
+    }
+    if let Ok(value) = std::env::var("PREV_DICTS") {
+        raw = Some(value);
+    }
+    raw.map(|list| std::env::split_paths(&list).collect())
+        .unwrap_or_default()
+}
+
+/// A positional that is not an existing path is looked up by name under the
+/// configured directories, with or without the `.mdx` suffix. Explicit paths
+/// are never rewritten, so a local file always wins over a configured name.
+fn resolve_inputs(inputs: Vec<String>, dirs: &[PathBuf]) -> Vec<String> {
+    inputs
+        .into_iter()
+        .map(|input| {
+            if Path::new(&input).exists() {
+                return input;
+            }
+            for dir in dirs {
+                for candidate in [dir.join(&input), dir.join(format!("{input}.mdx"))] {
+                    if candidate.is_file() {
+                        return candidate.to_string_lossy().into_owned();
+                    }
+                }
+            }
+            input
+        })
+        .collect()
 }
 
 /// Expand files and directories into one deterministic, deduplicated list.
@@ -1387,9 +1433,21 @@ async fn main() -> std::io::Result<()> {
             }
         }
     }
+    // The config file supplies the dictionary search path, so `prev` and
+    // `prev ask --q ...` work from any directory once it is set.
+    let default_config = default_ai_config();
+    let config_path = ai_config_path.clone().or_else(|| default_config.clone());
+    let dict_dirs = configured_dicts(ai_config_path.as_deref(), default_config.as_deref());
     if inputs.is_empty() {
-        usage();
+        if dict_dirs.is_empty() {
+            usage();
+        }
+        inputs = dict_dirs
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
     }
+    let inputs = resolve_inputs(inputs, &dict_dirs);
     let base = normalize_base(&base);
     let files = discover(&inputs);
     if files.is_empty() {
@@ -1428,7 +1486,7 @@ async fn main() -> std::io::Result<()> {
         println!("prev: {} dictionaries, {total} entries", dicts.len());
     }
 
-    let ai_path = ai_config_path.or_else(default_ai_config);
+    let ai_path = config_path;
     let ai_config = match AiConfig::load(ai_path.as_deref()) {
         Ok(config) => config,
         Err(error) => {
@@ -1751,6 +1809,33 @@ mod tests {
     /// `dict_base` writes the route and `dict_from_referer` reads it back; a
     /// change to one without the other would silently break root-absolute
     /// resources, so the pair is pinned together.
+    #[test]
+    fn bare_names_resolve_under_configured_dirs() {
+        let dir = std::env::temp_dir().join(format!("prev-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.mdx");
+        let target = dir.join("bare name.mdx");
+        fs::copy(&fixture, &target).unwrap();
+
+        let resolved = resolve_inputs(
+            vec![
+                "bare name".to_string(),
+                "bare name.mdx".to_string(),
+                "missing name".to_string(),
+            ],
+            std::slice::from_ref(&dir),
+        );
+        assert_eq!(resolved[0], target.to_string_lossy());
+        assert_eq!(resolved[1], target.to_string_lossy());
+        assert_eq!(resolved[2], "missing name");
+
+        // An explicit path is used as given, never searched.
+        let explicit = target.to_string_lossy().into_owned();
+        assert_eq!(resolve_inputs(vec![explicit.clone()], &[]), vec![explicit]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn dict_route_round_trips() {
         for base in ["", "/mdx-preview", "/deep/nested"] {

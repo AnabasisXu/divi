@@ -28,6 +28,22 @@ prev ~/Dictionaries            # 递归加载目录下所有 .mdx
 # listening on http://127.0.0.1:3030/mdx-preview/
 ```
 
+### 默认词典目录
+
+配置文件里写一行 `PREV_DICTS`，之后在任意目录都不用带路径：
+
+```sh
+PREV_DICTS=/usr/share/prev/dicts
+```
+
+```sh
+prev                                  # 加载 PREV_DICTS 里的全部词典
+prev ask --q "穷困的诗人写得更好"      # 用同一组词典回答
+prev ask 成语词典 --q "..."      # 裸名按 PREV_DICTS 的顺序查找，.mdx 可省
+```
+
+取值是平台路径列表（Linux 用 `:` 分隔），可以写目录也可以写单个 `.mdx`。裸名解析只在输入不是已存在的路径时发生，显式路径永远优先；同名取第一个匹配。真实环境变量 `PREV_DICTS` 覆盖配置文件里的值。
+
 ```sh
 prev a.mdx b.mdx --port 8080 --base ""
 ```
