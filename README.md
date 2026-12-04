@@ -145,9 +145,14 @@ prev rev idiom.mdx --describe "关于贫穷降低智商的成语" --ai-config pr
 
 ## AI 对话（词典工具）
 
-右侧面板可以就当前词典追问。回答不是凭模型记忆：服务端把词典做成只读工具交给模型，模型先查词头、再读正文，最后给出带引用的回答。引用可点击，在中栏打开原词条。
+右侧面板和 `prev ask` 走同一个工具循环。回答不是凭模型记忆：服务端把词典做成只读工具交给模型，模型先查词头、再读正文，最后给出带引用的回答。网页端引用可点击，在中栏打开原词条；命令行端答案写 stdout，工具行与引用写 stderr，`--json` 输出与网页 `done` 事件同字段的一个对象。
 
-这个功能**默认关闭**：不设 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时 `prev` 完全不联网，`POST {base}/api/ai/chat` 返回 503。没有内置模型。
+```sh
+prev ask idiom.mdx --q "穷困的诗人写得更好" --ai-config prev.env
+prev ask idiom.mdx --q "穷困的诗人写得更好" --json --ai-config prev.env
+```
+
+问题最多 2000 字。这个功能**默认关闭**：不设 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时 `prev` 完全不联网，网页 `POST {base}/api/ai/chat` 返回 503，`prev ask` 报 `ai provider not configured` 并退出 1。没有内置模型。
 
 ### 配置
 

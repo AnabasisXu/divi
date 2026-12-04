@@ -934,6 +934,7 @@ fn help() -> ! {
          \n\
          usage: prev <path>... [-g GROUP]... [--ai-config FILE] [--port N] [--base PATH]\n\
          \x20      prev rev <path>... (--gloss TERMS | --describe TEXT) [-n N] [--json]\n\
+         \x20      prev ask <path>... --q QUESTION [--json]\n\
          \n\
          \x20 <path>            .mdx file, or a directory searched for *.mdx\n\
          \x20 -g, --group NAME   add the paths listed in NAME.txt\n\
@@ -950,6 +951,11 @@ fn help() -> ! {
          \x20 --head WORD       a word the user named; ranks headwords repeating it\n\
          \x20 -n N              print N hits (default 5)\n\
          \x20 --json            machine-readable plan, answer, and hits\n\
+         \n\
+         ask runs one question through the same tool loop the web panel uses:\n\
+         the answer streams to stdout, tool rows and citations go to stderr.\n\
+         \x20 --q QUESTION      the question; up to 2000 characters\n\
+         \x20 --json            one object with answer, citations, rounds, counters\n\
          \n\
          groups: NAME.txt under $PREVIEW_GROUP_DIR, else %APPDATA%\\prev\\groups\n\
          (POSIX: $XDG_CONFIG_HOME/prev/groups); one path per line, # comments,\n\
@@ -1262,20 +1268,42 @@ async fn main() -> std::io::Result<()> {
     let mut base = std::env::var("PREVIEW_BASE").unwrap_or_else(|_| "/mdx-preview".into());
     let mut ai_config_path: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1).peekable();
-    // `prev rev` answers a meaning query and exits. It is the only mode that
-    // sets the plan, so a server started by mistake cannot run one.
-    let reverse = args.peek().map(String::as_str) == Some("rev");
-    if reverse {
-        args.next();
+    // One binary, three shapes: serve dictionaries, answer a meaning query
+    // (`rev`), or run one web-style chat question (`ask`). The mode decides
+    // which flags are legal, so a server started by mistake cannot run a query
+    // and a query cannot pin a port.
+    #[derive(PartialEq, Clone, Copy)]
+    enum Mode {
+        Serve,
+        Rev,
+        Ask,
     }
+    let mode = match args.peek().map(String::as_str) {
+        Some("rev") => {
+            args.next();
+            Mode::Rev
+        }
+        Some("ask") => {
+            args.next();
+            Mode::Ask
+        }
+        _ => Mode::Serve,
+    };
+    let rev = mode == Mode::Rev;
+    let ask = mode == Mode::Ask;
+    let serve = mode == Mode::Serve;
     let mut gloss_groups: Vec<Vec<String>> = Vec::new();
     let mut head_terms: Vec<String> = Vec::new();
     let mut describe: Option<String> = None;
+    let mut question: Option<String> = None;
     let mut rev_limit: usize = 5;
-    let mut rev_json = false;
+    let mut json_out = false;
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--port" | "-p" if !reverse => {
+            "--port" | "-p" => {
+                if !serve {
+                    usage();
+                }
                 port = args
                     .next()
                     .and_then(|v| v.parse().ok())
@@ -1288,32 +1316,67 @@ async fn main() -> std::io::Result<()> {
             }
             "--help" | "-h" => help(),
             "--version" | "-V" => version(),
-            "--gloss" | "--head" | "--describe" | "-n" | "--json" if !reverse => usage(),
-            "--gloss" => gloss_groups.push(
-                args.next()
-                    .map(|raw| terms(&raw))
-                    .unwrap_or_default(),
-            ),
-            "--head" => head_terms.push(args.next().unwrap_or_else(|| usage())),
-            "--describe" => describe = Some(args.next().unwrap_or_else(|| usage())),
+            "--gloss" => {
+                if !rev {
+                    usage();
+                }
+                gloss_groups.push(args.next().map(|raw| terms(&raw)).unwrap_or_default())
+            }
+            "--head" => {
+                if !rev {
+                    usage();
+                }
+                head_terms.push(args.next().unwrap_or_else(|| usage()))
+            }
+            "--describe" => {
+                if !rev {
+                    usage();
+                }
+                describe = Some(args.next().unwrap_or_else(|| usage()))
+            }
             "-n" => {
+                if !rev {
+                    usage();
+                }
                 rev_limit = args
                     .next()
                     .and_then(|v| v.parse().ok())
                     .filter(|n: &usize| *n > 0)
                     .unwrap_or_else(|| usage())
             }
-            "--json" => rev_json = true,
+            "-q" | "--q" => {
+                if !ask {
+                    usage();
+                }
+                question = Some(args.next().unwrap_or_else(|| usage()))
+            }
+            "--json" => {
+                if !rev && !ask {
+                    usage();
+                }
+                json_out = true;
+            }
             _ => inputs.push(a),
         }
     }
-    if reverse && describe.is_some() && !gloss_groups.iter().all(Vec::is_empty) {
+    if rev && describe.is_some() && !gloss_groups.iter().all(Vec::is_empty) {
         eprintln!("prev: --describe and --gloss are two ways to give a plan; pick one");
         std::process::exit(2);
     }
-    if reverse && describe.is_none() && gloss_groups.iter().all(Vec::is_empty) {
+    if rev && describe.is_none() && gloss_groups.iter().all(Vec::is_empty) {
         eprintln!("prev: rev needs --gloss TERMS or --describe TEXT");
         std::process::exit(2);
+    }
+    if ask {
+        let text = question.as_deref().unwrap_or("").trim();
+        if text.is_empty() {
+            eprintln!("prev: ask needs --q \"QUESTION\"");
+            std::process::exit(2);
+        }
+        if text.chars().count() > chat::MAX_TURN_CHARS {
+            eprintln!("prev: the question is limited to {} characters", chat::MAX_TURN_CHARS);
+            std::process::exit(2);
+        }
     }
     for spec in &groups {
         match load_group(spec) {
@@ -1396,7 +1459,23 @@ async fn main() -> std::io::Result<()> {
             .collect::<Vec<_>>(),
     }));
 
-    if reverse {
+    if ask {
+        let Some(cfg) = ai_config.clone() else {
+            eprintln!("prev: ai provider not configured");
+            std::process::exit(1);
+        };
+        let ok = chat::ask(
+            &cfg,
+            &dicts,
+            question.as_deref().unwrap_or(""),
+            json_out,
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        );
+        std::process::exit(if ok { 0 } else { 1 });
+    }
+
+    if rev {
         // Local plans need the postings for their frequencies; a search needs
         // the index anyway. Building it here keeps the reported search time
         // free of the build.
@@ -1423,7 +1502,7 @@ async fn main() -> std::io::Result<()> {
             eprintln!("prev: no usable search terms in that description");
             std::process::exit(1);
         }
-        run_reverse(&dicts, plan, origin.as_deref(), rev_limit, rev_json);
+        run_reverse(&dicts, plan, origin.as_deref(), rev_limit, json_out);
         std::process::exit(0);
     }
 

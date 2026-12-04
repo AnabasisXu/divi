@@ -12,12 +12,13 @@ use crate::AppState;
 use actix_web::web::Bytes;
 use actix_web::{post, web, HttpResponse};
 use serde_json::{json, Value};
+use std::io::Write;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 /// Frozen request limits: eight turns, two thousand characters each.
 const MAX_CHAT_MESSAGES: usize = 8;
-const MAX_TURN_CHARS: usize = 2000;
+pub(crate) const MAX_TURN_CHARS: usize = 2000;
 
 /// One client turn. Tool messages are not part of the client protocol.
 struct Turn {
@@ -634,10 +635,137 @@ pub(crate) async fn ai_chat(body: web::Json<Value>, state: web::Data<AppState>) 
     }
 }
 
+/// One question through the loop the browser uses: same prompt, tools, rounds
+/// and citation order. Prose goes to `out`; tool rows and citations go to
+/// `err`, so stdout stays pipeable. With `json`, nothing is streamed and one
+/// object carries the answer plus the counters the web `done` event reports.
+/// Returns false when the provider failed; the error text is already written.
+pub(crate) fn ask(
+    cfg: &AiConfig,
+    dicts: &[Arc<Dict>],
+    question: &str,
+    json: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> bool {
+    let input = ChatInput {
+        turns: vec![Turn {
+            role: "user",
+            content: question.trim().to_string(),
+        }],
+        active: None,
+    };
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    let cfg = cfg.clone();
+    let dicts: Vec<Arc<Dict>> = dicts.to_vec();
+    // The chat loop expects a blocking context; this thread owns that, and
+    // forwards events over a std channel so the async main thread can wait on
+    // them without `blocking_recv`.
+    std::thread::spawn(move || {
+        run_chat(cfg, &dicts, input, tx);
+    });
+    std::thread::spawn(move || {
+        while let Some(msg) = rx.blocking_recv() {
+            if out_tx.send(msg).is_err() {
+                return;
+            }
+        }
+    });
+
+    let mut answer = String::new();
+    let mut citations: Vec<Value> = Vec::new();
+    let mut seen: Vec<(usize, u32)> = Vec::new();
+    let mut done = Value::Null;
+    let mut failure: Option<(String, bool)> = None;
+    while let Ok(msg) = out_rx.recv() {
+        match msg {
+            ChatMsg::Ready => {}
+            ChatMsg::Tool(payload) => {
+                if !json {
+                    let _ = writeln!(err, "{}", tool_line(&payload));
+                }
+            }
+            ChatMsg::Delta(text) => {
+                answer.push_str(&text);
+                if !json {
+                    let _ = write!(out, "{text}");
+                    let _ = out.flush();
+                }
+            }
+            ChatMsg::Citation(citation) => {
+                if seen.contains(&(citation.dict, citation.k_id)) {
+                    continue;
+                }
+                seen.push((citation.dict, citation.k_id));
+                citations.push(json!({
+                    "dict": citation.dict,
+                    "k_id": citation.k_id,
+                    "word": citation.word,
+                    "name": citation.name,
+                }));
+            }
+            ChatMsg::Done(payload) => done = payload,
+            ChatMsg::Fail { error, partial } => failure = Some((error.message(), partial)),
+        }
+    }
+
+    if let Some((message, partial)) = failure {
+        if json {
+            let _ = writeln!(
+                out,
+                "{}",
+                json!({"error": message, "partial": partial, "answer": answer})
+            );
+        } else {
+            let _ = writeln!(err, "prev: {message}");
+        }
+        return false;
+    }
+    if json {
+        let mut payload = json!({"answer": answer, "citations": citations});
+        if let (Value::Object(payload), Value::Object(done)) = (&mut payload, &done) {
+            for (key, value) in done {
+                payload.insert(key.clone(), value.clone());
+            }
+        }
+        let _ = writeln!(out, "{payload}");
+    } else {
+        if !answer.ends_with('\n') {
+            let _ = writeln!(out);
+        }
+        if !citations.is_empty() {
+            let list: Vec<String> = citations
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{}（{}）",
+                        c["word"].as_str().unwrap_or(""),
+                        c["name"].as_str().unwrap_or("")
+                    )
+                })
+                .collect();
+            let _ = writeln!(err, "引用：{}", list.join("；"));
+        }
+    }
+    true
+}
+
+/// One line for a tool row, the same shape the panel renders: name plus the
+/// outcome summary when the tool reported one.
+fn tool_line(payload: &Value) -> String {
+    let name = payload["name"].as_str().unwrap_or("tool");
+    match payload["summary"].as_str() {
+        Some(summary) if !summary.is_empty() => format!("{name} · {summary}"),
+        _ => name.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
 
     /// Raw HTTP stub: one connection per reply, request body recorded. Each
     /// reply is a `(content-type, body)` pair served in order.
@@ -971,5 +1099,68 @@ mod tests {
         assert_eq!(digest["items"].as_array().unwrap().len(), 2);
         assert_eq!(digest["items"][0]["word"], "人穷嘴碎");
         assert_eq!(digest["items"][0]["k_id"], Value::Null);
+    }
+
+    #[test]
+    fn ask_streams_the_answer_and_lists_tools() {
+        let first = json!({"choices": [{"message": {
+            "content": "",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                "name": "list_dictionaries", "arguments": "{}"}}]
+        }}]});
+        let second = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": "答案"}}]})
+        )
+        .into_bytes();
+        let (url, _seen, server) = stub(vec![
+            ("application/json", first.to_string().into_bytes()),
+            ("text/event-stream", second.to_vec()),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let ok = ask(&config(url), &[], "有哪些词典", false, &mut out, &mut err);
+        server.join().unwrap();
+        assert!(ok);
+        assert_eq!(String::from_utf8(out).unwrap(), "答案\n");
+        assert!(String::from_utf8(err).unwrap().contains("list_dictionaries · "));
+    }
+
+    #[test]
+    fn ask_json_reports_the_web_done_counters() {
+        let first = json!({"choices": [{"message": {
+            "content": "",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                "name": "list_dictionaries", "arguments": "{}"}}]
+        }}]});
+        let second = format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({"choices": [{"delta": {"content": "答案"}}]})
+        )
+        .into_bytes();
+        let (url, _seen, server) = stub(vec![
+            ("application/json", first.to_string().into_bytes()),
+            ("text/event-stream", second.to_vec()),
+        ]);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let ok = ask(&config(url), &[], "有哪些词典", true, &mut out, &mut err);
+        server.join().unwrap();
+        assert!(ok);
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["answer"], "答案");
+        assert_eq!(reply["rounds"], 2);
+        assert_eq!(reply["tool_calls"], 1);
+        assert!(reply["total_ms"].is_number());
+    }
+
+    #[test]
+    fn ask_fails_when_the_provider_is_unreachable() {
+        let cfg = config("http://127.0.0.1:1/v1/chat/completions".to_string());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let ok = ask(&cfg, &[], "问题", false, &mut out, &mut err);
+        assert!(!ok);
+        assert!(String::from_utf8(err).unwrap().contains("prev: "));
     }
 }

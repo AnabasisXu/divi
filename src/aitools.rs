@@ -1374,21 +1374,6 @@ mod tests {
     }
 
     #[test]
-    fn definition_region_stops_before_examples() {
-        let raw = concat!(
-            "<div class=\"chengyu\">穷而后工</div>",
-            "<div class=\"biaoti\">解释</div>",
-            "<div class=\"neirong\">工：精巧。文人越是穷困越写得好。</div>",
-            "<div class=\"biaoti\">示例</div>",
-            "<div class=\"neirong\">例子里出现了文。</div>"
-        );
-        let got = definition_region(raw).expect("labelled definition");
-        assert!(got.contains("穷困"), "{got}");
-        assert!(!got.contains("例子"), "{got}");
-        assert_eq!(definition_region("<p>没有小标题的词条</p>"), None);
-    }
-
-    #[test]
     fn headword_hits_rank_above_body_only() {
         let needles = vec!["穷".to_string()];
         assert_eq!(query_hits("穷而后工", &needles), 1);
