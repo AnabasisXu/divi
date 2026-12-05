@@ -62,7 +62,10 @@ PREV_GROUP=/etc/prev/idioms.txt:/etc/prev/english.txt
 prev                                  # 只加载群组里的词典
 prev ask --q "穷困的诗人写得更好"      # 对话也用同一子集
 prev -g 成语词典                 # 命令行临时指定，覆盖 PREV_GROUP
+prev rev -g 成语词典 --gloss 穷  # rev/ask 模式下写子命令后面
 ```
+
+`rev` 与 `ask` 的子命令词要紧跟 `prev`，其余参数按任意顺序跟在后面。`prev -g X rev` 不是有效写法。
 
 群组项可以是三样东西，按顺序判断：已存在的文件（组文件本身）、`$PREVIEW_GROUP_DIR/NAME.txt`、`PREV_DICTS` 里的词典名。命令行给了 `-g` 就忽略 `PREV_GROUP`；两者都是与位置参数叠加。
 
