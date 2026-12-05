@@ -466,6 +466,59 @@ def run_cli(ctx, args, env=None, timeout=20):
     )
 
 
+def run_cli_tty(ctx, args, env=None, timeout=20):
+    """Run the CLI with stdout on a pseudo-terminal, like a real terminal.
+
+    Colour is only enabled when stdout is a TTY, so `run_cli` (pipes) can never
+    show that NO_COLOR is honoured. NO_COLOR is cleared before `env` is applied
+    so a test can opt in and a later run can prove the default is colour.
+    """
+    import pty
+    import select
+
+    e = os.environ.copy()
+    e.pop("PREVIEW_BASE", None)
+    e.pop("NO_COLOR", None)
+    if env:
+        e.update(env)
+    master, slave = pty.openpty()
+    try:
+        proc = subprocess.Popen(
+            [str(ctx.binary)] + args,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            env=e,
+        )
+    finally:
+        os.close(slave)
+
+    chunks = []
+    deadline = time.time() + timeout
+    try:
+        while True:
+            if time.time() > deadline:
+                proc.kill()
+                raise Failure(f"tty command timed out: {args}")
+            ready, _, _ = select.select([master], [], [], 0.1)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(master)
+        stderr = proc.stderr.read()
+        proc.stderr.close()
+        proc.wait(timeout=timeout)
+    return proc.returncode, b"".join(chunks).decode("utf-8", "replace"), stderr.decode(
+        "utf-8", "replace"
+    )
+
+
 # ------------------------------------------------------------------ generated
 
 
@@ -663,6 +716,107 @@ def _(ctx):
     eq(p.returncode, 1, "exit code")
     contains(p.stderr + p.stdout, "skipping", "diagnostics")
     contains(p.stderr, "no readable dictionaries", "stderr")
+
+
+# A group file is the documented way to point `prev` at one dictionary without
+# touching the user's config; it also keeps the render tests from pulling in the
+# default group. tests/fixtures/tiny.mdx holds Chinese headwords, so look up
+# one that is actually present rather than inventing an ASCII word.
+TINY_WORD = "穷困"
+
+
+def tiny_group(ctx):
+    tiny = ctx.gen / "tiny.mdx"
+    shutil.copyfile(ROOT / "tests" / "fixtures" / "tiny.mdx", tiny)
+    group = ctx.gen / "tiny.txt"
+    group.write_text(str(tiny) + "\n")
+    return tiny, group
+
+
+@test("cli", "render_plain")
+def _(ctx):
+    _, group = tiny_group(ctx)
+    p = run_cli(ctx, ["-g", str(group), "--no-color", TINY_WORD])
+    eq(p.returncode, 0, f"exit code (stderr={preview(p.stderr)})")
+    check(p.stdout.strip() != "", f"empty stdout (stderr={preview(p.stderr)})")
+    check("\x1b[" not in p.stdout, f"ANSI escape in plain output: {preview(p.stdout)}")
+
+
+@test("cli", "render_color")
+def _(ctx):
+    _, group = tiny_group(ctx)
+    p = run_cli(ctx, ["-g", str(group), "--color", TINY_WORD])
+    eq(p.returncode, 0, f"exit code (stderr={preview(p.stderr)})")
+    contains(p.stdout, "\x1b[", "ANSI colour on stdout")
+
+
+@test("cli", "render_json_plain")
+def _(ctx):
+    _, group = tiny_group(ctx)
+    p = run_cli(ctx, ["-g", str(group), "--json", "--color", TINY_WORD])
+    eq(p.returncode, 0, f"exit code (stderr={preview(p.stderr)})")
+    data = json.loads(p.stdout)
+    items = data.get("items") or []
+    check(items, f"no items in JSON: {preview(p.stdout)}")
+    for item in items:
+        body = item.get("body") or ""
+        check("\x1b[" not in body, f"ANSI escape in JSON body: {preview(body)}")
+
+
+@test("cli", "render_no_color_env")
+def _(ctx):
+    if sys.platform != "linux":
+        return "pty colour detection is Linux-only"
+    _, group = tiny_group(ctx)
+    args = ["-g", str(group), TINY_WORD]
+    code, out, err = run_cli_tty(ctx, args, env={"NO_COLOR": "1"})
+    eq(code, 0, f"exit code with NO_COLOR (stderr={preview(err)})")
+    check("\x1b[" not in out, f"NO_COLOR ignored on a TTY: {preview(out)}")
+    # The same command without NO_COLOR must colour, or the check above would
+    # pass simply because a TTY never enables colour.
+    code, out, err = run_cli_tty(ctx, args)
+    eq(code, 0, f"exit code on a TTY (stderr={preview(err)})")
+    contains(out, "\x1b[", "colour on a TTY without NO_COLOR")
+
+
+@test("cli", "service_mode")
+def _(ctx):
+    _, group = tiny_group(ctx)
+    port = free_port()
+    out = ctx.gen / "service.out"
+    err = ctx.gen / "service.err"
+    env = os.environ.copy()
+    env.pop("PREVIEW_BASE", None)
+    cmd = [
+        str(ctx.binary),
+        "service",
+        "-g",
+        str(group),
+        "--port",
+        str(port),
+        "--base",
+        "/prevtest",
+    ]
+    with open(out, "w") as fo, open(err, "w") as fe:
+        proc = subprocess.Popen(
+            cmd, cwd=str(ctx.workdir), stdout=fo, stderr=fe, text=True, env=env
+        )
+    try:
+        check(
+            wait_port("127.0.0.1", port, 10),
+            f"service did not listen: {preview(err.read_text())}",
+        )
+        time.sleep(0.3)
+        eq(proc.poll(), None, "service exited while serving")
+        eq(http(f"http://127.0.0.1:{port}/prevtest/api/parser").status, 200, "service API")
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
 
 # -------------------------------------------------------------- parse suite
