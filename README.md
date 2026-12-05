@@ -267,7 +267,7 @@ ai:
 
 `PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。单次 provider 调用默认 120 秒超时，`PREV_AI_TIMEOUT` 可设 5–600 秒；只有传输失败会重试一次。
 
-`reasoning`（或 `PREV_AI_REASONING`）会作为 `reasoning_effort` 同时发给两轮请求，取值 `none` / `low` / `medium` / `high`。端点支持时建议至少开 `medium`，需要更充分的推理可开 `high`：思考 token 计入 `max_tokens`，开思考后正文预算从 900 加到 1600；端点拒绝该参数或回答被截断时改回 `none`。
+不写 `reasoning` 时请求里不带 `reasoning_effort`，模型直接回答。写成 `none` / `low` / `medium` / `high` 才会开启（开思考后正文预算从 900 加到 1600）。实测本机网关支持该参数，但 `low` 及以上很容易把预算全花在 `reasoning_content` 上：小预算下正文为空，1600 预算下也可能只返回 thinking 块，prev 会当成空回答。因此默认不写，只有确认端点能稳定返回正文时才开。
 
 模型端点必须同时支持 `tools`（函数调用）和 SSE 流式输出。第一次调用带 `tool_choice:"required"`，模型必须先查词典；端点拒绝该参数时会返回 400，这类端点不能直接用于 AI 对话。
 

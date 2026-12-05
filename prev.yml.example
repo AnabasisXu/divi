@@ -29,5 +29,4 @@ ai:
   url: https://wududu.edu.kg/v1/chat/completions
   model: deepseek-v4-1-flash-1017
   key: ${DUDU_API_KEY}
-  # none / low / medium / high；端点支持时 medium 比较合适
-  reasoning: medium
+  # reasoning: none   # 默认不发送。实测本机网关开了会烧掉回答预算，见 README
