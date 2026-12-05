@@ -37,7 +37,7 @@ prev ~/Dictionaries            # 递归加载目录下所有 .mdx
 | Linux | `$XDG_CONFIG_HOME/prev/prev.env`，未设置 `XDG_CONFIG_HOME` 时是 `~/.config/prev/prev.env` |
 | Windows | `%APPDATA%\prev\prev.env` |
 
-`--ai-config FILE` 或环境变量 `PREV_AI_CONFIG` 可以指向别的文件，二者优先。工作目录、`/etc/prev`、旧名 `ai.env` 都不参与查找，避免别人目录里的 `prev.env` 决定密钥发往哪。词典与 AI 写在同一个文件里：
+`--ai-config FILE` 或环境变量 `PREV_AI_CONFIG` 可以指向别的文件，二者优先。工作目录、`/etc/prev`、旧名 `ai.env` 都不参与查找，避免别人目录里的 `prev.env` 决定密钥发往哪。`prev --help` 最后会打印实际使用的配置文件路径，括号里标出 `found` / `missing` 和来源（默认路径、`$PREV_AI_CONFIG`、`--ai-config`）。词典与 AI 写在同一个文件里：
 
 ```sh
 PREV_DICTS=/usr/share/prev/dicts

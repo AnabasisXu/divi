@@ -927,7 +927,15 @@ fn rpc_redirect(state: &AppState, dict: &Dict, params: &Value) -> Result<Value, 
     Ok(Value::Null)
 }
 
-fn help() -> ! {
+fn help(explicit: Option<&Path>) -> ! {
+    let (config_path, origin) = if let Some(path) = explicit {
+        (path.to_path_buf(), "from --ai-config")
+    } else if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
+        (PathBuf::from(path), "from $PREV_AI_CONFIG")
+    } else {
+        (user_config_file(), "default")
+    };
+    let state = if config_path.is_file() { "found" } else { "missing" };
     println!(
         "prev — single-file MDict (.mdx) viewer\n\
          \n\
@@ -954,12 +962,13 @@ fn help() -> ! {
          \x20 -h, --help         show this help\n\
          \x20 -V, --version      print the version\n\
          \n\
-         config: one file, PREV_AI_CONFIG or the per-user path\n\
-         (POSIX: ($XDG_CONFIG_HOME or ~/.config)/prev/prev.env;\n\
-         Windows: %APPDATA%\\prev\\prev.env). PREV_DICTS is the search path for\n\
-         bare names and PREV_GROUP the subset to load. A key is written as\n\
-         PREV_AI_KEY=${{NAME}} and ${{NAME}} is read from the environment, then\n\
-         from $PREV_SECRETS, ~/.secrets/env or ~/.config/prev/secrets.env"
+         \x20 config file: {} ({state}, {origin})\n\
+         \x20 --ai-config FILE or $PREV_AI_CONFIG overrides this path.\n\
+         \x20 PREV_DICTS is the search path for bare names and PREV_GROUP the\n\
+         \x20 subset to load. A key is written as PREV_AI_KEY=${{NAME}} and\n\
+         \x20 ${{NAME}} is read from the environment, then from $PREV_SECRETS,\n\
+         \x20 ~/.secrets/env or ~/.config/prev/secrets.env",
+        config_path.display()
     );
     std::process::exit(0);
 }
@@ -1378,16 +1387,10 @@ fn spawn_watcher(dirs: Vec<(PathBuf, Vec<usize>)>, tx: broadcast::Sender<String>
     });
 }
 
-/// The one config file. The explicit flag and `PREV_AI_CONFIG` still win; the
-/// default is `<config dir>/prev/prev.env`, where the config dir is
-/// `$XDG_CONFIG_HOME` or `~/.config` on POSIX and `%APPDATA%` on Windows.
-/// Nothing else is consulted: no working-directory file, no `/etc` copy, no
-/// legacy `ai.env`. One path decides the endpoint that receives the key.
-fn default_ai_config() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
-        return Some(PathBuf::from(path));
-    }
-    let base = std::env::var_os("APPDATA")
+/// `<config dir>`: `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `~/.config`
+/// on POSIX.
+fn user_config_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let home = std::env::var_os("HOME")
@@ -1397,8 +1400,22 @@ fn default_ai_config() -> Option<PathBuf> {
             std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".config"))
-        });
-    let path = base.join("prev").join("prev.env");
+        })
+}
+
+fn user_config_file() -> PathBuf {
+    user_config_dir().join("prev").join("prev.env")
+}
+
+/// The one config file. The explicit flag and `PREV_AI_CONFIG` still win; the
+/// default is `user_config_file()`, the path `--help` prints. Nothing else is
+/// consulted: no working-directory file, no `/etc` copy, no legacy `ai.env`.
+/// One path decides the endpoint that receives the key.
+fn default_ai_config() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
+        return Some(PathBuf::from(path));
+    }
+    let path = user_config_file();
     path.is_file().then_some(path)
 }
 
@@ -1428,7 +1445,7 @@ async fn main() -> std::io::Result<()> {
             "--ai-config" => {
                 ai_config_path = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())))
             }
-            "--help" | "-h" => help(),
+            "--help" | "-h" => help(ai_config_path.as_deref()),
             "--version" | "-V" => version(),
             // Words to look for, grouped by concept: the deterministic ranker.
             "--gloss" => gloss_groups.push(args.next().map(|raw| terms(&raw)).unwrap_or_default()),
