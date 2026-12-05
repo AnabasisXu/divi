@@ -84,28 +84,10 @@ const BLOCK_TAGS: &[&str] = &[
 /// removed, block boundaries turned into spaces, entities decoded, whitespace
 /// collapsed. Tables and pronunciation layout are intentionally flattened.
 pub(crate) fn strip_html(html: &str) -> String {
-    strip_html_with(html, ' ')
+    strip_html_with(html)
 }
 
-/// Same conversion, but a block boundary becomes a newline. A printed entry
-/// needs the labels on their own lines; the tool layer wants one flat line.
-pub(crate) fn strip_html_lines(html: &str) -> String {
-    let text = strip_html_with(html, '\n');
-    let mut out = String::with_capacity(text.len());
-    for line in text.split('\n') {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(line);
-    }
-    out
-}
-
-fn strip_html_with(html: &str, block_sep: char) -> String {
+fn strip_html_with(html: &str) -> String {
     let mut out = String::with_capacity(html.len().min(8192));
     let mut i = 0;
     while i < html.len() {
@@ -160,15 +142,10 @@ fn strip_html_with(html: &str, block_sep: char) -> String {
             continue;
         }
         if BLOCK_TAGS.contains(&name.as_str()) {
-            out.push(block_sep);
+            out.push(' ');
         }
     }
-    let decoded = decode_entities(&out);
-    if block_sep == '\n' {
-        decoded
-    } else {
-        collapse_whitespace(&decoded)
-    }
+    collapse_whitespace(&decode_entities(&out))
 }
 
 fn collapse_whitespace(text: &str) -> String {
@@ -188,7 +165,7 @@ fn collapse_whitespace(text: &str) -> String {
     out
 }
 
-fn decode_entities(text: &str) -> String {
+pub(crate) fn decode_entities(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {

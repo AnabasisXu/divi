@@ -15,6 +15,7 @@ mod gloss;
 mod log;
 mod mdict;
 mod reverse;
+mod term_render;
 mod text;
 
 use actix_web::http::StatusCode;
@@ -25,8 +26,9 @@ use dict::{is_hot_reloadable, Dict, ResourceLookup};
 use futures_util::StreamExt;
 use mdict::open;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{broadcast, Semaphore};
@@ -959,7 +961,8 @@ fn help(explicit: Option<&Path>) -> ! {
          \x20 prev                       serve the dictionaries from PREV_GROUP\n\
          \x20 prev WORD                  look the word up and print the entry\n\
          \x20 prev -d QUESTION           ask the dictionaries in plain language\n\
-         \x20 prev --gloss A,B --gloss C rank headwords by meaning\n\
+         \x20 prev -s A,B --gloss C   rank headwords by meaning\n\
+         \x20 prev service [OPTIONS]  serve the dictionaries; no word lookup\n\
          \x20 prev dir/ file.mdx        serve these instead of PREV_GROUP\n\
          \n\
          \x20 -g, --group NAME   load this group: a groups: entry in the config,\n\
@@ -967,11 +970,13 @@ fn help(explicit: Option<&Path>) -> ! {
          \x20                    or a dictionary name\n\
          \x20 -d, --define TEXT  question for the AI loop; answer on stdout,\n\
          \x20                    tool rows and citations on stderr\n\
-         \x20 --gloss A,B        one concept, comma-separated alternatives;\n\
+         \x20 -s, --gloss A,B    one concept, comma-separated alternatives;\n\
          \x20                    concepts are ANDed. Repeatable, no provider\n\
          \x20 --head WORD        a word the user named; ranks headwords using it\n\
          \x20 -n N               print N hits (default 5)\n\
          \x20 --json             one machine-readable object\n\
+         \x20 --color            force ANSI colour on stdout\n\
+         \x20 --no-color         plain text; also honours $NO_COLOR\n\
          \x20 --ai-config FILE   read this YAML or env config instead\n\
          \x20 --port N           listen port on 127.0.0.1 (default 3030)\n\
          \x20 --base PATH        public mount prefix (default /mdx-preview)\n\
@@ -1015,37 +1020,57 @@ fn terms(raw: &str) -> Vec<String> {
 /// `prev WORD`: show the entry for a headword, straight from the dictionaries.
 /// No provider, no index. Exact headwords first, then prefix matches, and the
 /// output is the same shape as `--gloss` hits minus the plan lines.
-fn run_lookup(dicts: &[Arc<Dict>], word: &str, as_json: bool) -> i32 {
+fn run_lookup(dicts: &[Arc<Dict>], word: &str, as_json: bool, color: bool) -> i32 {
     let needle = word.trim();
     if needle.is_empty() {
         eprintln!("prev: empty word");
         return 2;
     }
-    let mut hits: Vec<(usize, u32, String, String)> = Vec::new();
+    let mut hits: Vec<(usize, u32, String)> = Vec::new();
     for dict in dicts {
         // Exact match first: `find` tries the case variants internally.
         if let Some(k_id) = dict.mdx.find(needle) {
             if let Some(head) = dict.mdx.word(k_id).ok().flatten() {
-                if let Some(body) = gloss::entry_lines(dict, k_id) {
-                    hits.push((dict.id, k_id, head.to_string(), body));
+                if gloss::raw_body(dict, k_id).is_some() {
+                    hits.push((dict.id, k_id, head.to_string()));
                 }
             }
         }
         if let Ok(rows) = dict.mdx.search_prefix(needle, 3) {
             for (head, k_id) in rows {
-                if hits.iter().any(|(d, k, _, _)| *d == dict.id && *k == k_id) {
+                if hits.iter().any(|(d, k, _)| *d == dict.id && *k == k_id) {
                     continue;
                 }
-                if let Some(body) = gloss::entry_lines(dict, k_id) {
-                    hits.push((dict.id, k_id, head, body));
+                if gloss::raw_body(dict, k_id).is_some() {
+                    hits.push((dict.id, k_id, head));
                 }
             }
         }
     }
+
+    // The dictionary stylesheet is loaded once per dictionary and reused for
+    // every hit; a lookup with five hits should not parse the same CSS five
+    // times.
+    let mut tables: HashMap<usize, Arc<term_render::StyleTable>> = HashMap::new();
+    let bodies: Vec<(usize, u32, String, String, Arc<term_render::StyleTable>)> = hits
+        .into_iter()
+        .map(|(dict, k_id, head)| {
+            let html = gloss::raw_body(&dicts[dict], k_id).unwrap_or_default();
+            let table = style_table_for(&dicts[dict], &html, &mut tables);
+            // Inline `<style>` belongs to this entry, so layer it after the
+            // dictionary-level sheet the cache holds.
+            let table = term_render::entry_style(&table, &html)
+                .map(Arc::new)
+                .unwrap_or(table);
+            (dict, k_id, head, html, table)
+        })
+        .collect();
+
     if as_json {
-        let items: Vec<Value> = hits
+        let items: Vec<Value> = bodies
             .iter()
-            .map(|(dict, k_id, head, body)| {
+            .map(|(dict, k_id, head, html, table)| {
+                let body = drop_duplicate_headword(&term_render::render(html, table, false), head);
                 json!({
                     "dict": dict,
                     "dict_name": dicts[*dict].name,
@@ -1058,22 +1083,99 @@ fn run_lookup(dicts: &[Arc<Dict>], word: &str, as_json: bool) -> i32 {
         println!("{}", json!({"query": needle, "items": items}));
         return 0;
     }
-    if hits.is_empty() {
+    if bodies.is_empty() {
         println!("prev: no entry matches {needle:?}");
         return 1;
     }
-    for (i, (dict, _, head, body)) in hits.iter().enumerate() {
-        println!("{}. {}  [{}]", i + 1, head, dicts[*dict].name);
-        // Print the whole definition, one label per line. Truncation hides the
-        // part a reader came for, and an entry is at most a few KB.
-        for line in body.lines().filter(|line| !line.trim().is_empty()) {
-            println!("   {line}");
+    for (i, (dict, _, head, html, table)) in bodies.iter().enumerate() {
+        let body = drop_duplicate_headword(&term_render::render(html, table, color), head);
+        print_hit_header(i + 1, head, &dicts[*dict].name, color);
+        for line in body.lines() {
+            if line.trim().is_empty() {
+                println!();
+            } else {
+                println!("   {line}");
+            }
         }
-        if i + 1 < hits.len() {
+        if i + 1 < bodies.len() {
             println!();
         }
     }
     0
+}
+
+/// Hit header: number and dictionary name recede, the headword is the accent a
+/// reader scans for. Plain text keeps the exact old shape.
+fn print_hit_header(number: usize, head: &str, dict_name: &str, color: bool) {
+    if color {
+        println!(
+            "\x1b[38;2;130;140;155m{number}.\x1b[0m \x1b[1;38;2;255;200;40m{head}\x1b[0m  \x1b[38;2;130;140;155m[{dict_name}]\x1b[0m"
+        );
+    } else {
+        println!("{number}. {head}  [{dict_name}]");
+    }
+}
+
+/// Parse the stylesheet a dictionary links from its entries. Cached per
+/// dictionary for the duration of one command; per-entry `<style>` blocks are
+/// layered separately.
+fn style_table_for(
+    dict: &Dict,
+    html: &str,
+    cache: &mut HashMap<usize, Arc<term_render::StyleTable>>,
+) -> Arc<term_render::StyleTable> {
+    if let Some(table) = cache.get(&dict.id) {
+        return Arc::clone(table);
+    }
+    let mut css = String::new();
+    for href in term_render::linked_stylesheets(html) {
+        if let ResourceLookup::Found(body) = dict.resource(&href) {
+            css.push_str(&String::from_utf8_lossy(&body.bytes));
+            css.push('\n');
+        }
+    }
+    let table = Arc::new(term_render::StyleTable::parse(&css));
+    cache.insert(dict.id, Arc::clone(&table));
+    table
+}
+
+/// A dictionary often repeats the headword as the first body line. The hit
+/// header already shows it, so drop the duplicate. The first line may carry
+/// ANSI colour, which never belongs to the visible text.
+fn drop_duplicate_headword(body: &str, head: &str) -> String {
+    let mut lines = body.lines();
+    match lines.next() {
+        Some(first) if visible_text(first).trim() == head.trim() => {
+            lines.collect::<Vec<_>>().join("\n")
+        }
+        _ => body.to_string(),
+    }
+}
+
+fn visible_text(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            // Skip CSI: ESC [ params final. The '[' itself is in the final-byte
+            // range, so it must be consumed before looking for the terminator.
+            let mut in_body = false;
+            for c in chars.by_ref() {
+                if !in_body {
+                    if c == '[' {
+                        in_body = true;
+                    }
+                    continue;
+                }
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn run_reverse(
@@ -1082,6 +1184,7 @@ fn run_reverse(
     origin: Option<&str>,
     limit: usize,
     as_json: bool,
+    color: bool,
 ) {
     let started = std::time::Instant::now();
     let answer = reverse::search(dicts, &plan, limit);
@@ -1140,7 +1243,7 @@ fn run_reverse(
         if answer.complete { "" } else { ", partial" }
     );
     for (i, hit) in answer.hits.iter().enumerate() {
-        println!("{}. {}  [{}]", i + 1, hit.word, dicts[hit.dict].name);
+        print_hit_header(i + 1, &hit.word, &dicts[hit.dict].name, color);
         let matched: Vec<&str> = hit
             .matched
             .iter()
@@ -1420,12 +1523,19 @@ async fn main() -> std::io::Result<()> {
     let mut port: u16 = 3030;
     let mut base = std::env::var("PREVIEW_BASE").unwrap_or_else(|_| "/mdx-preview".into());
     let mut ai_config_path: Option<PathBuf> = None;
-    let mut args = std::env::args().skip(1).peekable();
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // `service` is the explicit way to say "serve, never look a word up".
+    let service_mode = argv.first().map(String::as_str) == Some("service");
+    if service_mode {
+        argv.remove(0);
+    }
+    let mut args = argv.into_iter().peekable();
     let mut gloss_groups: Vec<Vec<String>> = Vec::new();
     let mut head_terms: Vec<String> = Vec::new();
     let mut describe: Option<String> = None;
     let mut limit: usize = 5;
     let mut json_out = false;
+    let mut color_flag: Option<bool> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--port" | "-p" => {
@@ -1442,7 +1552,9 @@ async fn main() -> std::io::Result<()> {
             "--help" | "-h" => help(ai_config_path.as_deref()),
             "--version" | "-V" => version(),
             // Words to look for, grouped by concept: the deterministic ranker.
-            "--gloss" => gloss_groups.push(args.next().map(|raw| terms(&raw)).unwrap_or_default()),
+            "--gloss" | "-s" => {
+                gloss_groups.push(args.next().map(|raw| terms(&raw)).unwrap_or_default())
+            }
             "--head" => head_terms.push(args.next().unwrap_or_else(|| usage())),
             "-n" => {
                 limit = args
@@ -1454,6 +1566,8 @@ async fn main() -> std::io::Result<()> {
             // A question in plain language: the same loop the web panel runs.
             "-d" | "--define" => describe = Some(args.next().unwrap_or_else(|| usage())),
             "--json" => json_out = true,
+            "--color" => color_flag = Some(true),
+            "--no-color" => color_flag = Some(false),
             _ => inputs.push(a),
         }
     }
@@ -1467,7 +1581,7 @@ async fn main() -> std::io::Result<()> {
     }
     // One bare word that is not a file is a lookup, not a dictionary to serve.
     let mut word_query: Option<String> = None;
-    if !reverse_mode && !ask && inputs.len() == 1 {
+    if !reverse_mode && !ask && !service_mode && inputs.len() == 1 {
         let only = &inputs[0];
         if !Path::new(only).exists() {
             word_query = Some(only.clone());
@@ -1475,6 +1589,14 @@ async fn main() -> std::io::Result<()> {
         }
     }
     let lookup_mode = word_query.is_some();
+    // Colour only reaches a terminal; a pipe keeps the plain shape that
+    // scripts and `--json` read. `--color` / `--no-color` override.
+    let color = color_flag.unwrap_or_else(|| {
+        let term_ok = std::env::var("TERM")
+            .map(|term| term != "dumb")
+            .unwrap_or(true);
+        std::env::var_os("NO_COLOR").is_none() && term_ok && std::io::stdout().is_terminal()
+    });
     // The config file supplies the dictionary search path, so `prev` and
     // `prev -d ...` work from any directory once it is set. Its groups
     // let the user pick a subset instead of the whole directory.
@@ -1612,7 +1734,7 @@ async fn main() -> std::io::Result<()> {
     }));
 
     if let Some(word) = word_query {
-        std::process::exit(run_lookup(&dicts, &word, json_out));
+        std::process::exit(run_lookup(&dicts, &word, json_out, color));
     }
 
     if ask {
@@ -1641,7 +1763,7 @@ async fn main() -> std::io::Result<()> {
             groups: gloss_groups,
             head: head_terms,
         };
-        run_reverse(&dicts, plan, None, limit, json_out);
+        run_reverse(&dicts, plan, None, limit, json_out, color);
         std::process::exit(0);
     }
 
@@ -1985,6 +2107,15 @@ mod tests {
                 ("beta".to_string(), 3, 0),
                 ("beta".to_string(), 2, 1),
             ]
+        );
+    }
+
+    #[test]
+    fn duplicate_headword_survives_colour_codes() {
+        let body = "\x1b[1;38;2;67;172;67m上善若水\x1b[0m\n【拼音】：shàng shàn ruò shuǐ";
+        assert_eq!(
+            drop_duplicate_headword(body, "上善若水"),
+            "【拼音】：shàng shàn ruò shuǐ"
         );
     }
 
