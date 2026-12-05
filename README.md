@@ -30,7 +30,17 @@ prev ~/Dictionaries            # 递归加载目录下所有 .mdx
 
 ### 默认词典目录
 
-配置文件里写一行 `PREV_DICTS`，之后在任意目录都不用带路径：
+配置文件只有一个，`prev` 自己找到，不需要软链。查找顺序：
+
+| 顺序 | Linux | Windows |
+|---|---|---|
+| 1 | `--ai-config FILE` | 同 |
+| 2 | `$PREV_AI_CONFIG` | 同 |
+| 3 | `/etc/prev/prev.env` | `%PROGRAMDATA%\prev\prev.env` |
+| 4 | `$XDG_CONFIG_HOME/prev/prev.env`（默认 `~/.config`） | `%APPDATA%\prev\prev.env` |
+| 5 | 同名 `ai.env`，兼容旧名 | 同 |
+
+工作目录**不参与**查找，避免别人目录里的 `prev.env` 决定密钥发往哪。词典与 AI 写在同一个文件里：
 
 ```sh
 PREV_DICTS=/usr/share/prev/dicts
@@ -38,8 +48,8 @@ PREV_DICTS=/usr/share/prev/dicts
 
 ```sh
 prev                                  # 加载 PREV_DICTS 里的全部词典
-prev ask --q "穷困的诗人写得更好"      # 用同一组词典回答
-prev ask 成语词典 --q "..."      # 裸名按 PREV_DICTS 的顺序查找，.mdx 可省
+prev -d "穷困的诗人写得更好"           # 用同一组词典回答
+prev 成语词典                    # 裸名按 PREV_DICTS 的顺序查找，.mdx 可省
 ```
 
 取值是平台路径列表（Linux 用 `:` 分隔），可以写目录也可以写单个 `.mdx`。裸名解析只在输入不是已存在的路径时发生，显式路径永远优先；同名取第一个匹配。真实环境变量 `PREV_DICTS` 覆盖配置文件里的值。
@@ -60,12 +70,10 @@ PREV_GROUP=/etc/prev/idioms.txt:/etc/prev/english.txt
 
 ```sh
 prev                                  # 只加载群组里的词典
-prev ask --q "穷困的诗人写得更好"      # 对话也用同一子集
+prev -d "穷困的诗人写得更好"           # 问答也用同一子集
 prev -g 成语词典                 # 命令行临时指定，覆盖 PREV_GROUP
-prev rev -g 成语词典 --gloss 穷  # rev/ask 模式下写子命令后面
+prev -g 成语词典 穷而后工         # 在指定词典里查词
 ```
-
-`rev` 与 `ask` 的子命令词要紧跟 `prev`，其余参数按任意顺序跟在后面。`prev -g X rev` 不是有效写法。
 
 群组项可以是三样东西，按顺序判断：已存在的文件（组文件本身）、`$PREVIEW_GROUP_DIR/NAME.txt`、`PREV_DICTS` 里的词典名。命令行给了 `-g` 就忽略 `PREV_GROUP`；两者都是与位置参数叠加。
 
@@ -94,37 +102,68 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 - 目录递归不跟随符号链接目录；同一文件重复给出只加载一次；解析失败的词典跳过并打印原因
 - **群组**：`-g NAME` 读取 `NAME.txt`，一行一个路径，`#` 起注释，相对路径按组文件所在目录解析；`-g ./path/file.txt` 也可直接给文件；`-g 成语词典` 直接选中 `PREV_DICTS` 下的一本词典。组文件默认放在 `$PREVIEW_GROUP_DIR`，未设置时 Windows 取 `%APPDATA%\prev\groups`、POSIX 取 `$XDG_CONFIG_HOME/prev/groups`。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束
 
-### 命令行反查
+### 命令行：查词、问答、按意思找词
 
-`prev rev` 从意思找词头，不启服务、不联网：每个 `--gloss` 是一个概念，逗号分隔的多个词是同一概念的备选，概念之间是 AND。
+没有子命令词，参数决定行为。
+
+**直接查词**，不联网、不建索引：
 
 ```sh
-prev rev idiom.mdx --gloss 穷 --gloss 迟钝 -n 5
+prev 穷而后工
+# 1. 穷而后工  [成语词典]
+#    穷而后工
+#    【拼音】：qióng  ér  hòu  gōng
+#    解释
+#    工：精巧，精彩。旧时认为文人越是穷困不得志，诗文就写得越好。
+#    出处
+#    宋·欧阳修《梅圣俞诗集序》：“然则非诗之能穷人，殆穷者而后工也。”
+```
+
+查不到退 1，命中退 0；`--json` 输出 `{query, items:[{dict,dict_name,k_id,word,body}]}`。整条词条按「拼音 / 解释 / 出处 / 示例 / 语法」分行打印，不再压成一段。
+
+**一句话问答**，和网页面板同一条循环，答案走 stdout，工具行与引用走 stderr：
+
+```sh
+prev -d "穷诗人写得更好"
+# stdout: …最贴切的成语是 **穷而后工**…
+# stderr: reverse_lookup · 反查（3 组）：2 条，最贴近 穷而后工…
+```
+
+`-d` 需要 provider，最多 2000 字；`--json` 输出 `{answer,citations,rounds,tool_calls,ttft_ms,total_ms}`。
+
+**按意思找词**，确定性内核，不联网、不需要 provider：
+
+```sh
+prev --gloss 穷 --gloss 迟钝 -n 5
 # prev: 3 hit(s) after reading 3 bodies, 2 groups, 0 ms
-# 1. 人穷智短  [idiom]
+# 1. 人穷智短  [成语词典]
 #    match: 穷 / 迟钝 of 2
 #    …穷：困厄；短：短小。指人一到无路可走的时候，思想迟钝，办法也就不多了。…
 ```
 
-- `--gloss A,B` 可重复；`--head WORD` 表示用户直接说出的词，词头含它的条目优先
-- `-n N` 输出条数（默认 5）；`--json` 输出可解析结果，含 `complete`、`verified`、`ms`
-- 排序键依次是「覆盖了几个概念 → 命中的词有多长 → 词头是否重复该词 → 正文长度 → 词典与 k_id」，全部确定性；同一计划同一词典，结果不变
-- 没有条目满足全部概念时退回最窄的那个概念，并标记 `partial`（JSON 里 `complete=false`），不假装计划达成
-- 首次查询建正文索引：8.4 万条的词典约 3 秒，之后的单次查询不到 1 毫秒
+- `--gloss A,B` 可重复；每个 `--gloss` 是一个概念，逗号分隔的多个词是同一概念的备选，概念之间是 AND
+- `--head WORD` 表示用户直接说出的词，词头含它的条目优先
+- `-n N` 输出条数（默认 5）；`--json` 输出含 `complete`、`verified`、`ms`
+- 排序键依次是「覆盖了几个概念 → 命中的词有多长 → 词头是否重复该词 → 正文长度 → 词典与 k_id」，全部确定性
+- 没有条目满足全部概念时退回最窄的那个概念，并标记 `partial`（`complete=false`）
+- 首次查询建正文索引：8.4 万条约 3 秒，之后单次不到 1 毫秒
 
-`--describe` 把一句话交给服务端拆成检索词：配了 `PREV_AI_*` 就调一次模型，失败或没配时退回本地切分。计划会原样打印，所以「选词错了」和「排序错了」能直接分开看。
+**选词典**：`-g` 对三种模式都生效，覆盖配置里的 `PREV_GROUP`：
 
 ```sh
-prev rev idiom.mdx --describe "关于贫穷降低智商的成语" --ai-config prev.env
-# prev: plan model: 穷/贫困 + 愚/笨 (head 穷)
-# prev: 4 hit(s) after reading 4 bodies, 2 groups, 2 ms
-# 1. 反裘负薪  [idiom]
-#    match: 穷 / 愚 of 2
+prev -g 成语词典 穷而后工
+prev -g 成语词典 -d "穷诗人写得更好"
+prev -g idioms --gloss 穷 --gloss 迟钝
 ```
 
-- 模型只负责给词。召回、收窄、排序、置信都不由它决定，同一份计划永远得到同一个答案
-- `plan model:` 是模型给的词，`plan local:` 是本地切分（模型不可用时的退路），括号里写明失败原因
-- 本地切分没有模型可用的语义，只能给出低置信候选：`complete=false`，别把它当答案
+`-g` 可以是组文件路径、`$PREVIEW_GROUP_DIR/NAME.txt`，或 `PREV_DICTS` 下的一本词典名。
+
+**起服务**：不带以上任何参数时启动 HTTP/WS 服务，加载 `PREV_GROUP` 指定的词典；给位置参数则加载那些文件和目录。
+
+```sh
+prev                       # 用 PREV_GROUP
+prev /usr/share/prev/dicts --port 8080 --base ""
+```
 
 ## 界面与快捷键
 
@@ -186,14 +225,14 @@ prev rev idiom.mdx --describe "关于贫穷降低智商的成语" --ai-config pr
 
 ## AI 对话（词典工具）
 
-右侧面板和 `prev ask` 走同一个工具循环。回答不是凭模型记忆：服务端把词典做成只读工具交给模型，模型先查词头、再读正文，最后给出带引用的回答。网页端引用可点击，在中栏打开原词条；命令行端答案写 stdout，工具行与引用写 stderr，`--json` 输出与网页 `done` 事件同字段的一个对象。
+右侧面板和 `prev -d` 走同一个工具循环。回答不是凭模型记忆：服务端把词典做成只读工具交给模型，模型先查词头、再读正文，最后给出带引用的回答。网页端引用可点击，在中栏打开原词条；命令行端答案写 stdout，工具行与引用写 stderr，`--json` 输出与网页 `done` 事件同字段的一个对象。
 
 ```sh
-prev ask idiom.mdx --q "穷困的诗人写得更好" --ai-config prev.env
-prev ask idiom.mdx --q "穷困的诗人写得更好" --json --ai-config prev.env
+prev -d "穷困的诗人写得更好" --ai-config prev.env
+prev -d "穷困的诗人写得更好" --json --ai-config prev.env
 ```
 
-问题最多 2000 字。这个功能**默认关闭**：不设 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时 `prev` 完全不联网，网页 `POST {base}/api/ai/chat` 返回 503，`prev ask` 报 `ai provider not configured` 并退出 1。没有内置模型。
+问题最多 2000 字。这个功能**默认关闭**：不设 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时 `prev` 完全不联网，网页 `POST {base}/api/ai/chat` 返回 503，`prev -d` 报 `ai provider not configured` 并退出 1。没有内置模型。
 
 ### 配置
 

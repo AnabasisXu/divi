@@ -13,7 +13,6 @@ mod dict;
 mod gloss;
 mod log;
 mod mdict;
-mod plan;
 mod reverse;
 mod text;
 
@@ -932,38 +931,35 @@ fn help() -> ! {
     println!(
         "prev — single-file MDict (.mdx) viewer\n\
          \n\
-         usage: prev <path>... [-g GROUP]... [--ai-config FILE] [--port N] [--base PATH]\n\
-         \x20      prev rev <path>... (--gloss TERMS | --describe TEXT) [-n N] [--json]\n\
-         \x20      prev ask <path>... --q QUESTION [--json]\n\
+         usage: prev [WORD] [-g GROUP]... [-d QUESTION] [--gloss TERMS] [OPTIONS]\n\
          \n\
-         \x20 <path>            .mdx file, or a directory searched for *.mdx\n\
-         \x20 -g, --group NAME   add the paths listed in NAME.txt\n\
+         \x20 prev                       serve the dictionaries from PREV_GROUP\n\
+         \x20 prev WORD                  look the word up and print the entry\n\
+         \x20 prev -d QUESTION           ask the dictionaries in plain language\n\
+         \x20 prev --gloss A,B --gloss C rank headwords by meaning\n\
+         \x20 prev dir/ file.mdx        serve these instead of PREV_GROUP\n\
+         \n\
+         \x20 -g, --group NAME   load this group: a group file, a NAME.txt under\n\
+         \x20                    $PREVIEW_GROUP_DIR, or a dictionary name\n\
+         \x20 -d, --define TEXT  question for the AI loop; answer on stdout,\n\
+         \x20                    tool rows and citations on stderr\n\
+         \x20 --gloss A,B        one concept, comma-separated alternatives;\n\
+         \x20                    concepts are ANDed. Repeatable, no provider\n\
+         \x20 --head WORD        a word the user named; ranks headwords using it\n\
+         \x20 -n N               print N hits (default 5)\n\
+         \x20 --json             one machine-readable object\n\
          \x20 --ai-config FILE   read PREV_AI_* from an env-style file\n\
-         \x20 --port N          listen port on 127.0.0.1 (default 3030)\n\
-         \x20 --base PATH       public mount prefix (default /mdx-preview)\n\
-         \x20 -h, --help        show this help\n\
-         \x20 -V, --version     print the version\n\
+         \x20 --port N           listen port on 127.0.0.1 (default 3030)\n\
+         \x20 --base PATH        public mount prefix (default /mdx-preview)\n\
+         \x20 -h, --help         show this help\n\
+         \x20 -V, --version      print the version\n\
          \n\
-         rev finds headwords from meaning instead of spelling. Each --gloss is one\n\
-         concept whose comma-separated terms are alternatives; concepts are ANDed.\n\
-         \x20 --gloss A,B       one concept, e.g. --gloss 穷,困 --gloss 迟钝\n\
-         \x20 --describe TEXT   plan the terms from a sentence (provider, else local)\n\
-         \x20 --head WORD       a word the user named; ranks headwords repeating it\n\
-         \x20 -n N              print N hits (default 5)\n\
-         \x20 --json            machine-readable plan, answer, and hits\n\
-         \n\
-         ask runs one question through the same tool loop the web panel uses:\n\
-         the answer streams to stdout, tool rows and citations go to stderr.\n\
-         \x20 --q QUESTION      the question; up to 2000 characters\n\
-         \x20 --json            one object with answer, citations, rounds, counters\n\
-         \n\
-         groups: NAME.txt under $PREVIEW_GROUP_DIR, else %APPDATA%\\prev\\groups\n\
-         (POSIX: $XDG_CONFIG_HOME/prev/groups); one path per line, # comments,\n\
-         relative paths resolve against the group file. -g repeats.\n\
-         env: PREVIEW_BASE is the default when --base is absent; PREV_AI_CONFIG\n\
-         names a default AI config file; real PREV_AI_* variables override it.\n\
-         PREV_DICTS is a path list of dictionaries or directories: the default\n\
-         when no <path> is given, and the search path for bare names"
+         config: one file, PREV_AI_CONFIG or the per-user config path\n\
+         (POSIX: $XDG_CONFIG_HOME/prev/ai.env, else ~/.config/prev/ai.env;\n\
+         Windows: %APPDATA%\\prev\\ai.env). PREV_DICTS is the search path for\n\
+         bare names and PREV_GROUP the subset to load. A key is written as\n\
+         PREV_AI_KEY=${{NAME}} and ${{NAME}} is read from the environment, then\n\
+         from $PREV_SECRETS, ~/.secrets/env or ~/.config/prev/secrets.env"
     );
     std::process::exit(0);
 }
@@ -989,8 +985,72 @@ fn terms(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// `prev rev`: print the ranked answer and exit. The plan and the ranking are
+/// `--gloss`: print the ranked answer and exit. The plan and the ranking are
 /// the only inputs, so the same command always shows the same answer.
+/// `prev WORD`: show the entry for a headword, straight from the dictionaries.
+/// No provider, no index. Exact headwords first, then prefix matches, and the
+/// output is the same shape as `--gloss` hits minus the plan lines.
+fn run_lookup(dicts: &[Arc<Dict>], word: &str, as_json: bool) -> i32 {
+    let needle = word.trim();
+    if needle.is_empty() {
+        eprintln!("prev: empty word");
+        return 2;
+    }
+    let mut hits: Vec<(usize, u32, String, String)> = Vec::new();
+    for dict in dicts {
+        // Exact match first: `find` tries the case variants internally.
+        if let Some(k_id) = dict.mdx.find(needle) {
+            if let Some(head) = dict.mdx.word(k_id).ok().flatten() {
+                if let Some(body) = gloss::entry_lines(dict, k_id) {
+                    hits.push((dict.id, k_id, head.to_string(), body));
+                }
+            }
+        }
+        if let Ok(rows) = dict.mdx.search_prefix(needle, 3) {
+            for (head, k_id) in rows {
+                if hits.iter().any(|(d, k, _, _)| *d == dict.id && *k == k_id) {
+                    continue;
+                }
+                if let Some(body) = gloss::entry_lines(dict, k_id) {
+                    hits.push((dict.id, k_id, head, body));
+                }
+            }
+        }
+    }
+    if as_json {
+        let items: Vec<Value> = hits
+            .iter()
+            .map(|(dict, k_id, head, body)| {
+                json!({
+                    "dict": dict,
+                    "dict_name": dicts[*dict].name,
+                    "k_id": k_id,
+                    "word": head,
+                    "body": body,
+                })
+            })
+            .collect();
+        println!("{}", json!({"query": needle, "items": items}));
+        return 0;
+    }
+    if hits.is_empty() {
+        println!("prev: no entry matches {needle:?}");
+        return 1;
+    }
+    for (i, (dict, _, head, body)) in hits.iter().enumerate() {
+        println!("{}. {}  [{}]", i + 1, head, dicts[*dict].name);
+        // Print the whole definition, one label per line. Truncation hides the
+        // part a reader came for, and an entry is at most a few KB.
+        for line in body.lines().filter(|line| !line.trim().is_empty()) {
+            println!("   {line}");
+        }
+        if i + 1 < hits.len() {
+            println!();
+        }
+    }
+    0
+}
+
 fn run_reverse(
     dicts: &[Arc<Dict>],
     plan: reverse::Plan,
@@ -1082,7 +1142,13 @@ fn group_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config")
+            // HOME on POSIX, USERPROFILE on Windows.
+            PathBuf::from(
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .unwrap_or_default(),
+            )
+            .join(".config")
         });
     base.join("prev").join("groups")
 }
@@ -1312,26 +1378,42 @@ fn spawn_watcher(dirs: Vec<(PathBuf, Vec<usize>)>, tx: broadcast::Sender<String>
     });
 }
 
-/// Explicit PREV_AI_CONFIG wins, then ./prev.env, then the per-user config
-/// directory used by dictionary groups.
+/// One config file per user. The explicit flag and `PREV_AI_CONFIG` win, then
+/// the per-user config file. Nothing in the working directory is consulted: a
+/// stray `prev.env` in someone else's tree must not choose the endpoint that
+/// receives the key.
 fn default_ai_config() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    let local = PathBuf::from("prev.env");
-    if local.is_file() {
-        return Some(local);
+    // One file, found by both platforms without a symlink: the machine-wide
+    // location first, then the per-user one. The working directory is never
+    // consulted, so a stray prev.env in someone else's tree cannot choose the
+    // endpoint that receives the key.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if cfg!(windows) {
+        if let Some(programdata) = std::env::var_os("PROGRAMDATA") {
+            candidates.push(PathBuf::from(programdata).join("prev").join("prev.env"));
+        }
+    } else {
+        candidates.push(PathBuf::from("/etc/prev/prev.env"));
     }
-    let base = std::env::var_os("APPDATA")
+    let user_base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+                .unwrap_or_default();
             std::env::var_os("XDG_CONFIG_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".config"))
         });
-    let path = base.join("prev").join("ai.env");
-    path.is_file().then_some(path)
+    // `ai.env` is the old name and still works; `prev.env` is the one name for
+    // dictionaries and AI alike.
+    candidates.push(user_base.join("prev").join("prev.env"));
+    candidates.push(user_base.join("prev").join("ai.env"));
+    candidates.into_iter().find(|path| path.is_file())
 }
 
 #[actix_web::main]
@@ -1342,42 +1424,14 @@ async fn main() -> std::io::Result<()> {
     let mut base = std::env::var("PREVIEW_BASE").unwrap_or_else(|_| "/mdx-preview".into());
     let mut ai_config_path: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1).peekable();
-    // One binary, three shapes: serve dictionaries, answer a meaning query
-    // (`rev`), or run one web-style chat question (`ask`). The mode decides
-    // which flags are legal, so a server started by mistake cannot run a query
-    // and a query cannot pin a port.
-    #[derive(PartialEq, Clone, Copy)]
-    enum Mode {
-        Serve,
-        Rev,
-        Ask,
-    }
-    let mode = match args.peek().map(String::as_str) {
-        Some("rev") => {
-            args.next();
-            Mode::Rev
-        }
-        Some("ask") => {
-            args.next();
-            Mode::Ask
-        }
-        _ => Mode::Serve,
-    };
-    let rev = mode == Mode::Rev;
-    let ask = mode == Mode::Ask;
-    let serve = mode == Mode::Serve;
     let mut gloss_groups: Vec<Vec<String>> = Vec::new();
     let mut head_terms: Vec<String> = Vec::new();
     let mut describe: Option<String> = None;
-    let mut question: Option<String> = None;
-    let mut rev_limit: usize = 5;
+    let mut limit: usize = 5;
     let mut json_out = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--port" | "-p" => {
-                if !serve {
-                    usage();
-                }
                 port = args
                     .next()
                     .and_then(|v| v.parse().ok())
@@ -1390,70 +1444,42 @@ async fn main() -> std::io::Result<()> {
             }
             "--help" | "-h" => help(),
             "--version" | "-V" => version(),
-            "--gloss" => {
-                if !rev {
-                    usage();
-                }
-                gloss_groups.push(args.next().map(|raw| terms(&raw)).unwrap_or_default())
-            }
-            "--head" => {
-                if !rev {
-                    usage();
-                }
-                head_terms.push(args.next().unwrap_or_else(|| usage()))
-            }
-            "--describe" => {
-                if !rev {
-                    usage();
-                }
-                describe = Some(args.next().unwrap_or_else(|| usage()))
-            }
+            // Words to look for, grouped by concept: the deterministic ranker.
+            "--gloss" => gloss_groups.push(args.next().map(|raw| terms(&raw)).unwrap_or_default()),
+            "--head" => head_terms.push(args.next().unwrap_or_else(|| usage())),
             "-n" => {
-                if !rev {
-                    usage();
-                }
-                rev_limit = args
+                limit = args
                     .next()
                     .and_then(|v| v.parse().ok())
                     .filter(|n: &usize| *n > 0)
                     .unwrap_or_else(|| usage())
             }
-            "-q" | "--q" => {
-                if !ask {
-                    usage();
-                }
-                question = Some(args.next().unwrap_or_else(|| usage()))
-            }
-            "--json" => {
-                if !rev && !ask {
-                    usage();
-                }
-                json_out = true;
-            }
+            // A question in plain language: the same loop the web panel runs.
+            "-d" | "--define" => describe = Some(args.next().unwrap_or_else(|| usage())),
+            "--json" => json_out = true,
             _ => inputs.push(a),
         }
     }
-    if rev && describe.is_some() && !gloss_groups.iter().all(Vec::is_empty) {
-        eprintln!("prev: --describe and --gloss are two ways to give a plan; pick one");
+    // The shape follows the arguments: a question, a ranked lookup, a single
+    // existing word, or the server. Nothing here needs a subcommand word.
+    let reverse_mode = !gloss_groups.iter().all(Vec::is_empty);
+    let ask = describe.is_some();
+    if reverse_mode && ask {
+        eprintln!("prev: -d asks a question and --gloss ranks terms; pick one");
         std::process::exit(2);
     }
-    if rev && describe.is_none() && gloss_groups.iter().all(Vec::is_empty) {
-        eprintln!("prev: rev needs --gloss TERMS or --describe TEXT");
-        std::process::exit(2);
-    }
-    if ask {
-        let text = question.as_deref().unwrap_or("").trim();
-        if text.is_empty() {
-            eprintln!("prev: ask needs --q \"QUESTION\"");
-            std::process::exit(2);
-        }
-        if text.chars().count() > chat::MAX_TURN_CHARS {
-            eprintln!("prev: the question is limited to {} characters", chat::MAX_TURN_CHARS);
-            std::process::exit(2);
+    // One bare word that is not a file is a lookup, not a dictionary to serve.
+    let mut word_query: Option<String> = None;
+    if !reverse_mode && !ask && inputs.len() == 1 {
+        let only = &inputs[0];
+        if !Path::new(only).exists() {
+            word_query = Some(only.clone());
+            inputs.clear();
         }
     }
+    let lookup_mode = word_query.is_some();
     // The config file supplies the dictionary search path, so `prev` and
-    // `prev ask --q ...` work from any directory once it is set. Its groups
+    // `prev -d ...` work from any directory once it is set. Its groups
     // let the user pick a subset instead of the whole directory.
     let default_config = default_ai_config();
     let config_path = ai_config_path.clone().or_else(|| default_config.clone());
@@ -1470,7 +1496,7 @@ async fn main() -> std::io::Result<()> {
             }
         }
     }
-    if inputs.is_empty() {
+    if inputs.is_empty() && word_query.is_none() {
         if dict_dirs.is_empty() {
             usage();
         }
@@ -1507,15 +1533,23 @@ async fn main() -> std::io::Result<()> {
     }
     let _ = BASE.set(base.clone());
 
-    let total: usize = dicts.iter().map(|d| d.mdx.count()).sum();
-    if dicts.len() == 1 {
-        println!(
+    // The command-line modes write their result to stdout, so the banner goes
+    // to stderr there; the server keeps it on stdout.
+    let cli_mode = ask || reverse_mode || lookup_mode;
+    let banner = if dicts.len() == 1 {
+        format!(
             "prev: {} headwords from {}",
             dicts[0].mdx.count(),
             dicts[0].path.display()
-        );
+        )
     } else {
-        println!("prev: {} dictionaries, {total} entries", dicts.len());
+        let total: usize = dicts.iter().map(|d| d.mdx.count()).sum();
+        format!("prev: {} dictionaries, {total} entries", dicts.len())
+    };
+    if cli_mode {
+        eprintln!("{banner}");
+    } else {
+        println!("{banner}");
     }
 
     let ai_path = config_path;
@@ -1528,12 +1562,20 @@ async fn main() -> std::io::Result<()> {
     };
     if let Some(path) = ai_path.as_deref() {
         if ai_config.is_some() {
-            println!("prev: AI config {}", path.display());
+            if cli_mode {
+                eprintln!("prev: AI config {}", path.display());
+            } else {
+                println!("prev: AI config {}", path.display());
+            }
         }
     }
-    log::set_role(if ask || rev { "cli" } else { "web" });
+    log::set_role(if ask || reverse_mode || lookup_mode { "cli" } else { "web" });
     if let Some(path) = log::path_display() {
-        println!("prev: log {path}");
+        if cli_mode {
+            eprintln!("prev: log {path}");
+        } else {
+            println!("prev: log {path}");
+        }
     }
     log::event("startup", json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -1550,6 +1592,10 @@ async fn main() -> std::io::Result<()> {
             .collect::<Vec<_>>(),
     }));
 
+    if let Some(word) = word_query {
+        std::process::exit(run_lookup(&dicts, &word, json_out));
+    }
+
     if ask {
         let Some(cfg) = ai_config.clone() else {
             eprintln!("prev: ai provider not configured");
@@ -1558,7 +1604,7 @@ async fn main() -> std::io::Result<()> {
         let ok = chat::ask(
             &cfg,
             &dicts,
-            question.as_deref().unwrap_or(""),
+            describe.as_deref().unwrap_or(""),
             json_out,
             &mut std::io::stdout(),
             &mut std::io::stderr(),
@@ -1566,34 +1612,17 @@ async fn main() -> std::io::Result<()> {
         std::process::exit(if ok { 0 } else { 1 });
     }
 
-    if rev {
-        // Local plans need the postings for their frequencies; a search needs
-        // the index anyway. Building it here keeps the reported search time
-        // free of the build.
+    if reverse_mode {
+        // A search needs the body index; building it here keeps the reported
+        // search time free of the build.
         for dict in &dicts {
             let _ = dict.gloss();
         }
-        let planned = describe
-            .as_deref()
-            .map(|text| plan::build(&dicts, ai_config.as_ref(), text));
-        let (plan, origin) = match planned {
-            Some(planned) => {
-                let label = planned.label();
-                (planned.plan, Some(label))
-            }
-            None => (
-                reverse::Plan {
-                    groups: gloss_groups,
-                    head: head_terms,
-                },
-                None,
-            ),
+        let plan = reverse::Plan {
+            groups: gloss_groups,
+            head: head_terms,
         };
-        if plan.groups.is_empty() {
-            eprintln!("prev: no usable search terms in that description");
-            std::process::exit(1);
-        }
-        run_reverse(&dicts, plan, origin.as_deref(), rev_limit, json_out);
+        run_reverse(&dicts, plan, None, limit, json_out);
         std::process::exit(0);
     }
 

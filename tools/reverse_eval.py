@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Measure `prev rev` on the idiom cases, one process per case.
+"""Measure the ranked lookup on the idiom cases, one process per case.
 
 Two modes:
 
-  plan      each case ships the bridge words that connect the question to the
+  plan      `--gloss`; each case ships the bridge words that connect the question to the
             entry's own wording (穷 + 迟钝 for 穷会让人变笨). This measures the
             ranker alone, with no model in the loop.
   describe  each case ships only the question and the binary plans the terms
@@ -59,14 +59,15 @@ def invoke(command):
 
 
 def run_plan(args, first, second):
-    command = [args.binary, "rev", args.dict]
+    # The subcommand word is gone: the flags alone select the ranked lookup.
+    command = [args.binary, args.dict]
     for group in (first, second):
         command += ["--gloss", ",".join(group)]
     return invoke(command + ["-n", str(args.limit), "--json"])
 
 
 def run_describe(args, question):
-    command = [args.binary, "rev", args.dict, "--describe", question]
+    command = [args.binary, args.dict, "-d", question]
     if args.ai_config:
         command += ["--ai-config", args.ai_config]
     return invoke(command + ["-n", str(args.limit), "--json"])

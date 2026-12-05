@@ -5,7 +5,7 @@
 //! live here so the tool layer and `reverse` share one implementation.
 
 use crate::dict::Dict;
-use crate::text::{definition_region, is_cjk, strip_html};
+use crate::text::{definition_region, is_cjk, strip_html, strip_html_lines};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -276,6 +276,14 @@ pub(crate) fn intersect_terms(
 pub(crate) fn gloss_body(dict: &Dict, k_id: u32) -> Option<String> {
     let raw = raw_body(dict, k_id)?;
     Some(strip_html(definition_region(&raw).unwrap_or(&raw)))
+}
+
+/// The entry as printed lines, one label per line. The CLI lookup uses this;
+/// the tool layer stays on `plain_body`, which is one flat line.
+pub(crate) fn entry_lines(dict: &Dict, k_id: u32) -> Option<String> {
+    // The whole entry, not just the definition block: a reader asking for a
+    // word wants its pronunciation, source and examples too.
+    Some(strip_html_lines(&raw_body(dict, k_id)?))
 }
 
 /// Everything the entry says, tags stripped; used for filtering.

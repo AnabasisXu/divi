@@ -51,11 +51,11 @@ python3 tools/prevtest.py run --suite ui --artifacts ./artifacts
 
 ## 反向查词评测
 
-`prev rev` 跑的是确定性内核：每个 `--gloss` 是一个概念，逗号分隔的多个词是同一概念的备选，概念之间是 AND。排序、置信和片段都由 Rust 决定，没有 provider 参与，同一条命令可以复现同一个答案。
+`--gloss` 跑的是确定性内核：每个 `--gloss` 是一个概念，逗号分隔的多个词是同一概念的备选，概念之间是 AND。排序、置信和片段都由 Rust 决定，没有 provider 参与，同一条命令可以复现同一个答案。
 
 ```sh
-./prev rev idiom.mdx --gloss 穷 --gloss 迟钝 -n 5         # 文本输出
-./prev rev idiom.mdx --gloss 穷,困 --gloss 迟钝 --json    # 机器可读
+./prev idiom.mdx --gloss 穷 --gloss 迟钝 -n 5               # 文本输出
+./prev idiom.mdx --gloss 穷,困 --gloss 迟钝 --json          # 机器可读
 python3 tools/reverse_eval.py --binary ./prev --dict idiom.mdx
 ```
 

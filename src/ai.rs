@@ -111,9 +111,23 @@ impl AiConfig {
     /// are optional. Any required value missing or blank turns the feature off.
     pub fn load(path: Option<&Path>) -> Result<Option<AiConfig>, String> {
         let mut values: HashMap<String, String> = HashMap::new();
+        let mut key_reference: Option<String> = None;
         if let Some(path) = path {
             let text = fs::read_to_string(path)
                 .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            // Read the raw text first: it names the variable, which the error
+            // message needs when the expansion comes up empty.
+            for (key, raw) in parse_env_raw(&text) {
+                if key == "PREV_AI_KEY" {
+                    let raw = raw.trim().to_string();
+                    if let Some(name) = raw
+                        .strip_prefix("${")
+                        .and_then(|rest| rest.strip_suffix('}'))
+                    {
+                        key_reference = Some(name.to_string());
+                    }
+                }
+            }
             for (key, value) in parse_env(&text) {
                 values.insert(key, value);
             }
@@ -139,6 +153,20 @@ impl AiConfig {
         if url.is_empty() || model.is_empty() {
             return Ok(None);
         }
+        // A config that names a variable which resolves to nothing is a setup
+        // error: without this check the provider answers 401 and the reason is
+        // invisible.
+        if let Some(name) = key_reference.as_deref() {
+            if values.get("PREV_AI_KEY").map(|v| v.trim().is_empty()).unwrap_or(true) {
+                return Err(format!(
+                    "PREV_AI_KEY=${{{name}}} resolved to empty; export {name} or add it to {}",
+                    secrets_files()
+                        .first()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "the secrets file".to_string())
+                ));
+            }
+        }
         let key = values
             .get("PREV_AI_KEY")
             .map(|v| v.trim().to_string())
@@ -158,13 +186,59 @@ impl AiConfig {
 
 /// `KEY=VALUE` lines. Blank lines and full-line `#` / `;` comments are
 /// ignored; an optional `export ` prefix and one pair of matching quotes are
-/// stripped; `${NAME}` is replaced from the environment (missing names become
-/// empty, so an unset key stays unconfigured).
+/// stripped; `${NAME}` is replaced from the environment or the secrets file
+/// (a missing name becomes empty, so an unset key stays unconfigured).
 pub(crate) fn parse_env(text: &str) -> Vec<(String, String)> {
     parse_env_raw(text)
         .into_iter()
-        .map(|(key, value)| (key, expand_vars(&value)))
+        .map(|(key, value)| (key, expand_with(&value, secret_lookup)))
         .collect()
+}
+
+/// Where `KEY=${NAME}` gets `NAME` from: the process, then the user's secrets
+/// file. The CLI is often started from a shell that never sourced it, and a
+/// blank key then shows up as a provider 401 instead of a clear error.
+fn secret_lookup(name: &str) -> Option<String> {
+    if let Ok(value) = std::env::var(name) {
+        if !value.trim().is_empty() {
+            return Some(value);
+        }
+    }
+    for path in secrets_files() {
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for (key, value) in parse_env_raw(&text) {
+            if key == name && !value.trim().is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// `PREV_SECRETS` may name one file; otherwise the usual sources are tried in
+/// order. A missing file is not an error, it just contributes nothing.
+fn secrets_files() -> Vec<std::path::PathBuf> {
+    if let Ok(path) = std::env::var("PREV_SECRETS") {
+        let path = path.trim();
+        if !path.is_empty() {
+            return vec![std::path::PathBuf::from(path)];
+        }
+    }
+    // HOME on POSIX, USERPROFILE on Windows; APPDATA is the last resort.
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default();
+    let mut files = vec![
+        home.join(".secrets").join("env"),
+        home.join(".config").join("prev").join("secrets.env"),
+    ];
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        files.push(std::path::PathBuf::from(appdata).join("prev").join("secrets.env"));
+    }
+    files
 }
 
 /// The same file parse without expanding `${NAME}`. Dictionary search paths and
@@ -197,9 +271,6 @@ pub(crate) fn parse_env_raw(text: &str) -> Vec<(String, String)> {
     out
 }
 
-fn expand_vars(value: &str) -> String {
-    expand_with(value, |name| std::env::var(name).ok())
-}
 
 fn expand_with<F: Fn(&str) -> Option<String>>(value: &str, lookup: F) -> String {
     let mut out = String::with_capacity(value.len());
@@ -704,6 +775,25 @@ mod tests {
         let got = parse_env_raw("PREV_DICTS=$1;$2\nPREV_AI_KEY=${MISSING}\n");
         assert_eq!(got[0].1, "$1;$2");
         assert_eq!(got[1].1, "${MISSING}");
+    }
+
+    /// A shell that never sourced the secrets file must still get the key: the
+    /// name is resolved from the file, not only from the process.
+    #[test]
+    fn a_key_reference_resolves_from_the_secrets_file() {
+        let dir = std::env::temp_dir().join(format!("prev-secrets-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("env");
+        fs::write(&file, "PREV_TEST_KEY=secret-value\n").unwrap();
+        std::env::set_var("PREV_SECRETS", &file);
+        std::env::remove_var("PREV_TEST_KEY");
+
+        let got = parse_env("PREV_AI_KEY=${PREV_TEST_KEY}\n");
+        assert_eq!(got[0].1, "secret-value");
+
+        std::env::remove_var("PREV_SECRETS");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
