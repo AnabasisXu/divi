@@ -9,6 +9,7 @@
 mod ai;
 mod aitools;
 mod chat;
+mod config;
 mod dict;
 mod gloss;
 mod log;
@@ -944,7 +945,10 @@ fn help(explicit: Option<&Path>) -> ! {
     } else if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
         (PathBuf::from(path), "from $PREV_AI_CONFIG")
     } else {
-        (user_config_file(), "default")
+        (
+            default_ai_config().unwrap_or_else(|| user_config_dir().join("prev").join("prev.yml")),
+            "default",
+        )
     };
     let state = if config_path.is_file() { "found" } else { "missing" };
     println!(
@@ -958,8 +962,9 @@ fn help(explicit: Option<&Path>) -> ! {
          \x20 prev --gloss A,B --gloss C rank headwords by meaning\n\
          \x20 prev dir/ file.mdx        serve these instead of PREV_GROUP\n\
          \n\
-         \x20 -g, --group NAME   load this group: a group file, a NAME.txt under\n\
-         \x20                    $PREVIEW_GROUP_DIR, or a dictionary name\n\
+         \x20 -g, --group NAME   load this group: a groups: entry in the config,\n\
+         \x20                    a group file, a NAME.txt under $PREVIEW_GROUP_DIR,\n\
+         \x20                    or a dictionary name\n\
          \x20 -d, --define TEXT  question for the AI loop; answer on stdout,\n\
          \x20                    tool rows and citations on stderr\n\
          \x20 --gloss A,B        one concept, comma-separated alternatives;\n\
@@ -967,7 +972,7 @@ fn help(explicit: Option<&Path>) -> ! {
          \x20 --head WORD        a word the user named; ranks headwords using it\n\
          \x20 -n N               print N hits (default 5)\n\
          \x20 --json             one machine-readable object\n\
-         \x20 --ai-config FILE   read PREV_AI_* from an env-style file\n\
+         \x20 --ai-config FILE   read this YAML or env config instead\n\
          \x20 --port N           listen port on 127.0.0.1 (default 3030)\n\
          \x20 --base PATH        public mount prefix (default /mdx-preview)\n\
          \x20 -h, --help         show this help\n\
@@ -975,10 +980,10 @@ fn help(explicit: Option<&Path>) -> ! {
          \n\
          \x20 config file: {} ({state}, {origin})\n\
          \x20 --ai-config FILE or $PREV_AI_CONFIG overrides this path.\n\
-         \x20 PREV_DICTS is the search path for bare names and PREV_GROUP the\n\
-         \x20 subset to load. A key is written as PREV_AI_KEY=${{NAME}} and\n\
-         \x20 ${{NAME}} is read from the environment, then from $PREV_SECRETS,\n\
-         \x20 ~/.secrets/env or ~/.config/prev/secrets.env",
+         \x20 dicts: is the search path (directories load every .mdx below\n\
+         \x20 them) and group: names the groups: entry to load. In ai:, write\n\
+         \x20 key: ${{NAME}}; ${{NAME}} comes from the environment, then from\n\
+         \x20 $PREV_SECRETS, ~/.secrets/env or ~/.config/prev/secrets.env",
         config_path.display()
     );
     std::process::exit(0);
@@ -1173,10 +1178,19 @@ fn group_dir() -> PathBuf {
     base.join("prev").join("groups")
 }
 
-/// One group: an existing file, `NAME.txt` under `group_dir()`, or a single
-/// dictionary name resolved under the configured dictionary directories. The
-/// last form is how a subset loads without a group file.
-fn load_group(spec: &str, dict_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
+/// One group: a name defined in the config file, an existing file, `NAME.txt`
+/// under `group_dir()`, or a single dictionary name resolved under the
+/// configured dictionary directories. Config groups come first, so
+/// `PREV_GROUP=成语` selects the list, not a file with that name.
+fn load_group(
+    spec: &str,
+    dict_dirs: &[PathBuf],
+    config_groups: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<Vec<String>, String> {
+    if let Some(paths) = config_groups.get(spec) {
+        // A bare name in a group is resolved under the dictionary search path.
+        return Ok(resolve_inputs(paths.clone(), dict_dirs));
+    }
     let direct = PathBuf::from(spec);
     let file = if direct.is_file() {
         direct
@@ -1190,7 +1204,7 @@ fn load_group(spec: &str, dict_dirs: &[PathBuf]) -> Result<Vec<String>, String> 
             {
                 return Ok(vec![hit]);
             }
-            return Err(missing_group(spec, &dir));
+            return Err(missing_group(spec, &dir, config_groups));
         }
         named
     };
@@ -1217,23 +1231,30 @@ fn parse_group(text: &str, base: &Path) -> Vec<String> {
         .collect()
 }
 
-fn missing_group(spec: &str, dir: &Path) -> String {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) == Some("txt") {
-                path.file_stem().map(|s| s.to_string_lossy().into_owned())
-            } else {
-                None
-            }
-        })
-        .collect();
+fn missing_group(
+    spec: &str,
+    dir: &Path,
+    config_groups: &std::collections::BTreeMap<String, Vec<String>>,
+) -> String {
+    let mut names: Vec<String> = config_groups.keys().cloned().collect();
+    names.extend(
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("txt") {
+                    path.file_stem().map(|s| s.to_string_lossy().into_owned())
+                } else {
+                    None
+                }
+            }),
+    );
     names.sort();
+    names.dedup();
     if names.is_empty() {
-        format!("unknown group {spec:?}: no group files in {}", dir.display())
+        format!("unknown group {spec:?}: no groups configured, no group files in {}", dir.display())
     } else {
         format!("unknown group {spec:?}: available: {}", names.join(", "))
     }
@@ -1265,48 +1286,6 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
             out.push(child);
         }
     }
-}
-
-/// `PREV_DICTS` from the default config, then the explicit one, then the real
-/// environment. Dictionary paths are independent of which AI config is in use,
-/// so `--ai-config` must not erase them. The value is a platform path list of
-/// `.mdx` files or directories.
-fn configured_dicts(explicit: Option<&Path>, default: Option<&Path>) -> Vec<PathBuf> {
-    let mut raw: Option<String> = None;
-    for path in [default, explicit].into_iter().flatten() {
-        if let Ok(text) = fs::read_to_string(path) {
-            for (key, value) in ai::parse_env_raw(&text) {
-                if key == "PREV_DICTS" {
-                    raw = Some(value);
-                }
-            }
-        }
-    }
-    if let Ok(value) = std::env::var("PREV_DICTS") {
-        raw = Some(value);
-    }
-    raw.map(|list| std::env::split_paths(&list).collect())
-        .unwrap_or_default()
-}
-
-/// `PREV_GROUP` from the config file, then the real environment: a path list
-/// of group files, group names, directories, or dictionary names.
-fn configured_groups(config: Option<&Path>) -> Vec<String> {
-    let mut raw: Option<String> = None;
-    if let Some(path) = config {
-        if let Ok(text) = fs::read_to_string(path) {
-            for (key, value) in ai::parse_env_raw(&text) {
-                if key == "PREV_GROUP" {
-                    raw = Some(value);
-                }
-            }
-        }
-    }
-    if let Ok(value) = std::env::var("PREV_GROUP") {
-        raw = Some(value);
-    }
-    raw.map(|list| std::env::split_paths(&list).map(|p| p.to_string_lossy().into_owned()).collect())
-        .unwrap_or_default()
 }
 
 /// A positional that is not an existing path is looked up by name under the
@@ -1414,20 +1393,24 @@ fn user_config_dir() -> PathBuf {
         })
 }
 
-fn user_config_file() -> PathBuf {
-    user_config_dir().join("prev").join("prev.env")
-}
-
 /// The one config file. The explicit flag and `PREV_AI_CONFIG` still win; the
-/// default is `user_config_file()`, the path `--help` prints. Nothing else is
-/// consulted: no working-directory file, no `/etc` copy, no legacy `ai.env`.
-/// One path decides the endpoint that receives the key.
+/// default is `prev.yml` in the user config directory, or an existing
+/// `prev.env` there. Nothing else is consulted: no working-directory file, no
+/// `/etc` copy, no legacy `ai.env`. One path decides the endpoint that
+/// receives the key.
 fn default_ai_config() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    let path = user_config_file();
-    path.is_file().then_some(path)
+    // Prefer the YAML shape; keep reading an existing env file so installs
+    // configured by prevcfg keep working.
+    let dir = user_config_dir().join("prev");
+    let yaml = dir.join("prev.yml");
+    if yaml.is_file() {
+        return Some(yaml);
+    }
+    let env = dir.join("prev.env");
+    env.is_file().then_some(env)
 }
 
 #[actix_web::main]
@@ -1497,12 +1480,40 @@ async fn main() -> std::io::Result<()> {
     // let the user pick a subset instead of the whole directory.
     let default_config = default_ai_config();
     let config_path = ai_config_path.clone().or_else(|| default_config.clone());
-    let dict_dirs = configured_dicts(ai_config_path.as_deref(), default_config.as_deref());
+    let base_config = match config::Config::read(default_config.as_deref()) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("prev: {e}");
+            std::process::exit(2);
+        }
+    };
+    let explicit_config = ai_config_path
+        .as_deref()
+        .filter(|path| Some(*path) != default_config.as_deref());
+    let config = match explicit_config {
+        Some(path) => match config::Config::read(Some(path)) {
+            Ok(over) => base_config.merge(over),
+            Err(e) => {
+                eprintln!("prev: {e}");
+                std::process::exit(2);
+            }
+        },
+        None => base_config,
+    };
+    let dict_dirs: Vec<PathBuf> = config.dicts.iter().map(PathBuf::from).collect();
     if groups.is_empty() {
-        groups = configured_groups(config_path.as_deref());
+        groups = config
+            .group
+            .as_deref()
+            .map(|raw| {
+                std::env::split_paths(raw)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
     }
     for spec in &groups {
-        match load_group(spec, &dict_dirs) {
+        match load_group(spec, &dict_dirs, &config.groups) {
             Ok(paths) => inputs.extend(paths),
             Err(e) => {
                 eprintln!("prev: {e}");
@@ -1547,8 +1558,8 @@ async fn main() -> std::io::Result<()> {
     }
     let _ = BASE.set(base.clone());
 
-    // The command-line modes write their result to stdout, so the banner goes
-    // to stderr there; the server keeps it on stdout.
+    // A lookup prints just the entry: startup details would be noise on
+    // stderr and break scripts that read the result. The server keeps them.
     let cli_mode = ask || reverse_mode || lookup_mode;
     let banner = if dicts.len() == 1 {
         format!(
@@ -1560,34 +1571,28 @@ async fn main() -> std::io::Result<()> {
         let total: usize = dicts.iter().map(|d| d.mdx.count()).sum();
         format!("prev: {} dictionaries, {total} entries", dicts.len())
     };
-    if cli_mode {
-        eprintln!("{banner}");
-    } else {
+    if !cli_mode {
         println!("{banner}");
     }
 
     let ai_path = config_path;
-    let ai_config = match AiConfig::load(ai_path.as_deref()) {
+    let ai_config = match AiConfig::from_values(&config.ai, config.key_reference.as_deref()) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("prev: {error}");
             std::process::exit(2);
         }
     };
-    if let Some(path) = ai_path.as_deref() {
-        if ai_config.is_some() {
-            if cli_mode {
-                eprintln!("prev: AI config {}", path.display());
-            } else {
+    if !cli_mode {
+        if let Some(path) = ai_path.as_deref() {
+            if ai_config.is_some() {
                 println!("prev: AI config {}", path.display());
             }
         }
     }
-    log::set_role(if ask || reverse_mode || lookup_mode { "cli" } else { "web" });
-    if let Some(path) = log::path_display() {
-        if cli_mode {
-            eprintln!("prev: log {path}");
-        } else {
+    log::set_role(if cli_mode { "cli" } else { "web" });
+    if !cli_mode {
+        if let Some(path) = log::path_display() {
             println!("prev: log {path}");
         }
     }
@@ -1893,11 +1898,11 @@ mod tests {
         let target = dir.join("成语词典.mdx");
         fs::copy(&fixture, &target).unwrap();
 
-        let got = load_group("成语词典", std::slice::from_ref(&dir)).unwrap();
+        let got = load_group("成语词典", std::slice::from_ref(&dir), &Default::default()).unwrap();
         assert_eq!(got, vec![target.to_string_lossy()]);
-        let got = load_group("成语词典.mdx", std::slice::from_ref(&dir)).unwrap();
+        let got = load_group("成语词典.mdx", std::slice::from_ref(&dir), &Default::default()).unwrap();
         assert_eq!(got, vec![target.to_string_lossy()]);
-        assert!(load_group("no such word", std::slice::from_ref(&dir)).is_err());
+        assert!(load_group("no such word", std::slice::from_ref(&dir), &Default::default()).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -1,0 +1,33 @@
+# prev 配置：词典与 AI provider 写在同一个文件里。
+# 默认位置 ~/.config/prev/prev.yml（Windows: %APPDATA%\prev\prev.yml）。
+# 旧的 KEY=VALUE 形式仍然可读，见 prev.env.example。
+
+# 去哪找词典：目录会递归加载所有子目录里的 .mdx。
+# 省略时默认 /usr/share/prev/dicts。
+dicts:
+  - /usr/share/prev/dicts
+
+# 当前加载哪一组（对应下面 groups: 的键）。
+group: 成语
+
+# 词典组：名字 -> 文件或目录列表。相对路径按本文件所在目录解析。
+groups:
+  成语:
+    - 成语词典.mdx
+    - 成语通检.mdx
+    - 索引成语典.mdx
+  eng:
+    - 英汉词典.mdx
+    - 英汉词典词组版.mdx
+    - 英语用法问答.mdx
+    - 俚语词典.mdx
+    - machine-translate.mdx
+
+# AI provider。url 与 model 缺一即视为未配置，prev 不联网。
+# key 用 ${NAME} 引用，值放在环境变量或 ~/.secrets/env，不写进本文件。
+ai:
+  url: https://wududu.edu.kg/v1/chat/completions
+  model: deepseek-v4-1-flash-1017
+  key: ${DUDU_API_KEY}
+  # none / low / medium / high；端点支持时 medium 比较合适
+  reasoning: medium

@@ -28,51 +28,52 @@ prev ~/Dictionaries            # 递归加载目录下所有 .mdx
 # listening on http://127.0.0.1:3030/mdx-preview/
 ```
 
-### 默认词典目录
+### 默认词典目录与群组
 
-配置文件只有一个，`prev` 只读一个默认路径，不需要软链：
+配置文件只有一个，`prev` 按固定顺序查找，不需要软链：
 
 | 平台 | 路径 |
 |---|---|
-| Linux | `$XDG_CONFIG_HOME/prev/prev.env`，未设置 `XDG_CONFIG_HOME` 时是 `~/.config/prev/prev.env` |
-| Windows | `%APPDATA%\prev\prev.env` |
+| Linux | `$XDG_CONFIG_HOME/prev/prev.yml`，其次同目录已有的 `prev.env` |
+| Windows | `%APPDATA%\prev\prev.yml`，其次同目录已有的 `prev.env` |
 
-`--ai-config FILE` 或环境变量 `PREV_AI_CONFIG` 可以指向别的文件，二者优先。工作目录、`/etc/prev`、旧名 `ai.env` 都不参与查找，避免别人目录里的 `prev.env` 决定密钥发往哪。`prev --help` 最后会打印实际使用的配置文件路径，括号里标出 `found` / `missing` 和来源（默认路径、`$PREV_AI_CONFIG`、`--ai-config`）。词典与 AI 写在同一个文件里：
+YAML 形式对应 tuider 的 `groups:` 结构，词典组写在同一份文件里：
 
-```sh
-PREV_DICTS=/usr/share/prev/dicts
+```yaml
+# 去哪找：目录会递归加载所有子目录里的 .mdx
+dicts:
+  - /usr/share/prev/dicts
+
+# 当前加载哪一组
+group: 成语
+
+groups:
+  成语:
+    - 成语词典.mdx
+    - 成语通检.mdx
+    - 索引成语典.mdx
+  eng:
+    - 英汉词典.mdx
+    - 英语用法问答.mdx
 ```
 
 ```sh
-prev                                  # 加载 PREV_DICTS 里的全部词典
-prev -d "穷困的诗人写得更好"           # 用同一组词典回答
-prev 成语词典                    # 裸名按 PREV_DICTS 的顺序查找，.mdx 可省
+prev                          # 加载 group: 指定的那一组
+prev -g eng                   # 临时换组
+prev -g eng hello             # 在 eng 组里查词
+prev 穷而后工                 # 按 group: 加载的组查词
 ```
 
-取值是平台路径列表（Linux 用 `:` 分隔），可以写目录也可以写单个 `.mdx`。裸名解析只在输入不是已存在的路径时发生，显式路径永远优先；同名取第一个匹配。真实环境变量 `PREV_DICTS` 覆盖配置文件里的值。
+`groups:` 的键就是组名，值可以是文件，也可以是目录；相对路径按配置文件所在目录解析。没写 `dicts:` 时默认读 `/usr/share/prev/dicts`。裸名解析只在输入不是已存在的路径时发生，显式路径永远优先；同名取第一个匹配。真实环境变量 `PREV_DICTS`、`PREV_GROUP` 覆盖文件里的值。
 
-### 只加载一个子集（群组）
-
-`PREV_DICTS` 只定义「去哪找」，加载什么由 `PREV_GROUP` 决定。目录会整目录递归加载，所以想只开几本时写群组：
+旧版 `KEY=VALUE` 配置文件仍然可以读，`--ai-config FILE` 也能指向 `.env` 或 `.yml`：
 
 ```sh
 PREV_DICTS=/usr/share/prev/dicts
-
-# 只加载一本：直接写词典名（.mdx 可省），在 PREV_DICTS 里查找
 PREV_GROUP=成语词典
-
-# 加载多本：一行一个词典名或路径的 .txt，路径列表用冒号分隔
-PREV_GROUP=/etc/prev/idioms.txt:/etc/prev/english.txt
 ```
 
-```sh
-prev                                  # 只加载群组里的词典
-prev -d "穷困的诗人写得更好"           # 问答也用同一子集
-prev -g 成语词典                 # 命令行临时指定，覆盖 PREV_GROUP
-prev -g 成语词典 穷而后工         # 在指定词典里查词
-```
-
-群组项可以是三样东西，按顺序判断：已存在的文件（组文件本身）、`$PREVIEW_GROUP_DIR/NAME.txt`、`PREV_DICTS` 里的词典名。命令行给了 `-g` 就忽略 `PREV_GROUP`；两者都是与位置参数叠加。
+组名还可以来自组文件：`$PREVIEW_GROUP_DIR/NAME.txt` 一行一个路径，`#` 起注释，相对路径按组文件所在目录解析；`-g ./path/file.txt` 也可直接给文件；`-g 成语词典` 直接选中词典名。判断顺序是配置里的 `groups:`、已存在的文件、`NAME.txt`、词典名。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束。
 
 ```sh
 prev a.mdx b.mdx --port 8080 --base ""
@@ -97,7 +98,7 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 - 前缀可以是 `mdx-preview`、`/mdx-preview/` 等写法，自动规范化
 - 环境变量 `PREVIEW_BASE` 提供默认值，`--base` 覆盖它
 - 目录递归不跟随符号链接目录；同一文件重复给出只加载一次；解析失败的词典跳过并打印原因
-- **群组**：`-g NAME` 读取 `NAME.txt`，一行一个路径，`#` 起注释，相对路径按组文件所在目录解析；`-g ./path/file.txt` 也可直接给文件；`-g 成语词典` 直接选中 `PREV_DICTS` 下的一本词典。组文件默认放在 `$PREVIEW_GROUP_DIR`，未设置时 Windows 取 `%APPDATA%\prev\groups`、POSIX 取 `$XDG_CONFIG_HOME/prev/groups`。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束
+- **群组**：`-g NAME` 先查配置的 `groups:`，再读取 `NAME.txt`（一行一个路径，`#` 起注释，相对路径按组文件所在目录解析）；`-g ./path/file.txt` 也可直接给文件；`-g 成语词典` 直接选中 `PREV_DICTS` 下的一本词典。组文件默认放在 `$PREVIEW_GROUP_DIR`，未设置时 Windows 取 `%APPDATA%\prev\groups`、POSIX 取 `$XDG_CONFIG_HOME/prev/groups`。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束
 
 ### 命令行：查词、问答、按意思找词
 
@@ -237,30 +238,36 @@ prev -d "穷困的诗人写得更好" --json --ai-config prev.env
 
 ```sh
 mkdir -p ~/.config/prev
-cp prev.env.example ~/.config/prev/prev.env
+cp prev.yml.example ~/.config/prev/prev.yml
 prev dictionary.mdx
 ```
 
 模板在仓库根目录：
 
 ```
+prev.yml.example
 prev.env.example
 ```
 
-文件是 `KEY=VALUE` 形式，空行和整行 `#` 注释会被忽略。`${NAME}` 由 prev 自己从环境变量展开；变量不存在时按空值处理，因此密钥可以不写进文件。systemd 的 `EnvironmentFile=` 和 docker 的 `--env-file` 不会展开这个写法，必须让 prev 自己读 `--ai-config`：
+`ai:` 段写 provider；密钥用 `${NAME}` 引用，prev 自己从环境变量展开，变量不存在时按空值处理，因此密钥可以不写进文件：
 
-```sh
-export MOXUNA_API_KEY=sk-...
-PREV_AI_KEY=${MOXUNA_API_KEY}
+```yaml
+ai:
+  url: https://api.example.com/v1/chat/completions
+  model: deepseek-chat
+  key: ${MOXUNA_API_KEY}
+  reasoning: none
 ```
 
-不传 `--ai-config` 时只读一个默认文件：`$XDG_CONFIG_HOME/prev/prev.env`（默认 `~/.config/prev/prev.env`），Windows 是 `%APPDATA%\prev\prev.env`。环境变量 `PREV_AI_CONFIG` 指向的文件优先。
+`--ai-config FILE` 也接受旧的 `KEY=VALUE` 文件（`prev.env.example` 是模板），空行和整行 `#` 注释会被忽略。systemd 的 `EnvironmentFile=` 和 docker 的 `--env-file` 不会展开 `${NAME}`，必须让 prev 自己读配置。
+
+不传 `--ai-config` 时只读一个默认文件：`$XDG_CONFIG_HOME/prev/prev.yml`（默认 `~/.config/prev/prev.yml`），没有该文件时读同目录的 `prev.env`；Windows 是 `%APPDATA%\prev\prev.yml`。环境变量 `PREV_AI_CONFIG` 指向的文件优先。
 
 真实 `PREV_AI_*` 环境变量会覆盖文件里的同名项，方便容器或 systemd 临时改配置。
 
 `PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。单次 provider 调用默认 120 秒超时，`PREV_AI_TIMEOUT` 可设 5–600 秒；只有传输失败会重试一次。
 
-`PREV_AI_REASONING` 会作为 `reasoning_effort` 同时发给两轮请求。DeepSeek 这类推理模型不关思考时会先把 token 花在 `reasoning_content` 上，正文为空；用这类模型时设成 `none`。
+`reasoning`（或 `PREV_AI_REASONING`）会作为 `reasoning_effort` 同时发给两轮请求，取值 `none` / `low` / `medium` / `high`。端点支持时建议至少开 `medium`，需要更充分的推理可开 `high`：思考 token 计入 `max_tokens`，开思考后正文预算从 900 加到 1600；端点拒绝该参数或回答被截断时改回 `none`。
 
 模型端点必须同时支持 `tools`（函数调用）和 SSE 流式输出。第一次调用带 `tool_choice:"required"`，模型必须先查词典；端点拒绝该参数时会返回 400，这类端点不能直接用于 AI 对话。
 

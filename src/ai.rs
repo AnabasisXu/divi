@@ -9,12 +9,14 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
-use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// Answer budget for both rounds. The final answer is prose, not a word list.
 const MAX_ANSWER_TOKENS: u64 = 900;
+/// Thinking tokens count against `max_tokens`, so a reasoning model gets extra
+/// room and does not leave the answer truncated.
+const REASONING_TOKENS: u64 = 700;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default ceiling for one provider round. Free gateways show a long tail: a
 /// 6-call sample had 1.0 s to 18.7 s, so 15 s cut real answers.
@@ -106,42 +108,15 @@ impl AiError {
 }
 
 impl AiConfig {
-    /// Load an env-style file, then let real environment variables override
-    /// it. `PREV_AI_URL` and `PREV_AI_MODEL` are required; key and reasoning
-    /// are optional. Any required value missing or blank turns the feature off.
-    pub fn load(path: Option<&Path>) -> Result<Option<AiConfig>, String> {
-        let mut values: HashMap<String, String> = HashMap::new();
-        let mut key_reference: Option<String> = None;
-        if let Some(path) = path {
-            let text = fs::read_to_string(path)
-                .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            // Read the raw text first: it names the variable, which the error
-            // message needs when the expansion comes up empty.
-            for (key, raw) in parse_env_raw(&text) {
-                if key == "PREV_AI_KEY" {
-                    let raw = raw.trim().to_string();
-                    if let Some(name) = raw
-                        .strip_prefix("${")
-                        .and_then(|rest| rest.strip_suffix('}'))
-                    {
-                        key_reference = Some(name.to_string());
-                    }
-                }
-            }
-            for (key, value) in parse_env(&text) {
-                values.insert(key, value);
-            }
-        }
-        for key in [
-            "PREV_AI_URL",
-            "PREV_AI_MODEL",
-            "PREV_AI_KEY",
-            "PREV_AI_REASONING",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                values.insert(key.to_string(), value);
-            }
-        }
+    /// Build from raw `PREV_AI_*` values with `${NAME}` expanded.
+    pub(crate) fn from_values(
+        raw: &std::collections::BTreeMap<String, String>,
+        key_reference: Option<&str>,
+    ) -> Result<Option<AiConfig>, String> {
+        let values: HashMap<String, String> = raw
+            .iter()
+            .map(|(key, value)| (key.clone(), expand_with(value, secret_lookup)))
+            .collect();
         let url = values
             .get("PREV_AI_URL")
             .map(|v| v.trim().to_string())
@@ -156,7 +131,7 @@ impl AiConfig {
         // A config that names a variable which resolves to nothing is a setup
         // error: without this check the provider answers 401 and the reason is
         // invisible.
-        if let Some(name) = key_reference.as_deref() {
+        if let Some(name) = key_reference {
             if values.get("PREV_AI_KEY").map(|v| v.trim().is_empty()).unwrap_or(true) {
                 return Err(format!(
                     "PREV_AI_KEY=${{{name}}} resolved to empty; export {name} or add it to {}",
@@ -188,6 +163,7 @@ impl AiConfig {
 /// ignored; an optional `export ` prefix and one pair of matching quotes are
 /// stripped; `${NAME}` is replaced from the environment or the secrets file
 /// (a missing name becomes empty, so an unset key stays unconfigured).
+#[cfg(test)]
 pub(crate) fn parse_env(text: &str) -> Vec<(String, String)> {
     parse_env_raw(text)
         .into_iter()
@@ -302,10 +278,15 @@ fn request_body(
     tool_choice: &str,
     stream: bool,
 ) -> String {
+    let max_tokens = if cfg.reasoning.is_some() {
+        MAX_ANSWER_TOKENS + REASONING_TOKENS
+    } else {
+        MAX_ANSWER_TOKENS
+    };
     let mut request = json!({
         "model": cfg.model,
         "stream": stream,
-        "max_tokens": MAX_ANSWER_TOKENS,
+        "max_tokens": max_tokens,
         "messages": messages,
         "tools": tools,
         "tool_choice": tool_choice,
