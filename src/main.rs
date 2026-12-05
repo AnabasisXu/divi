@@ -928,6 +928,17 @@ fn rpc_redirect(state: &AppState, dict: &Dict, params: &Value) -> Result<Value, 
 }
 
 fn help(explicit: Option<&Path>) -> ! {
+    // `--help` exits before the loop reaches a later `--ai-config`, so scan
+    // the raw arguments for it; the printed path must match what would load.
+    let explicit = explicit.map(Path::to_path_buf).or_else(|| {
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            if arg == "--ai-config" {
+                return args.next().map(PathBuf::from);
+            }
+        }
+        None
+    });
     let (config_path, origin) = if let Some(path) = explicit {
         (path.to_path_buf(), "from --ai-config")
     } else if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
