@@ -161,6 +161,15 @@ impl AiConfig {
 /// stripped; `${NAME}` is replaced from the environment (missing names become
 /// empty, so an unset key stays unconfigured).
 pub(crate) fn parse_env(text: &str) -> Vec<(String, String)> {
+    parse_env_raw(text)
+        .into_iter()
+        .map(|(key, value)| (key, expand_vars(&value)))
+        .collect()
+}
+
+/// The same file parse without expanding `${NAME}`. Dictionary search paths and
+/// group lists use this so a name with `$` or a later expansion is not eaten.
+pub(crate) fn parse_env_raw(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for raw in text.lines() {
         let line = raw.trim();
@@ -183,7 +192,7 @@ pub(crate) fn parse_env(text: &str) -> Vec<(String, String)> {
                 value = value[1..value.len() - 1].to_string();
             }
         }
-        out.push((key.to_string(), expand_vars(&value)));
+        out.push((key.to_string(), value));
     }
     out
 }
@@ -688,6 +697,13 @@ mod tests {
         );
         assert_eq!(expand_with("${MISSING}", |_| None), "");
         assert_eq!(expand_with("keep ${unclosed", |_| None), "keep ${unclosed");
+    }
+
+    #[test]
+    fn env_file_expands_only_at_the_start() {
+        let got = parse_env_raw("PREV_DICTS=$1;$2\nPREV_AI_KEY=${MISSING}\n");
+        assert_eq!(got[0].1, "$1;$2");
+        assert_eq!(got[1].1, "${MISSING}");
     }
 
     #[test]

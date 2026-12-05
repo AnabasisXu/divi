@@ -1189,7 +1189,7 @@ fn configured_dicts(explicit: Option<&Path>, default: Option<&Path>) -> Vec<Path
     let mut raw: Option<String> = None;
     for path in [default, explicit].into_iter().flatten() {
         if let Ok(text) = fs::read_to_string(path) {
-            for (key, value) in ai::parse_env(&text) {
+            for (key, value) in ai::parse_env_raw(&text) {
                 if key == "PREV_DICTS" {
                     raw = Some(value);
                 }
@@ -1209,7 +1209,7 @@ fn configured_groups(config: Option<&Path>) -> Vec<String> {
     let mut raw: Option<String> = None;
     if let Some(path) = config {
         if let Ok(text) = fs::read_to_string(path) {
-            for (key, value) in ai::parse_env(&text) {
+            for (key, value) in ai::parse_env_raw(&text) {
                 if key == "PREV_GROUP" {
                     raw = Some(value);
                 }
