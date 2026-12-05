@@ -954,9 +954,9 @@ fn help() -> ! {
          \x20 -h, --help         show this help\n\
          \x20 -V, --version      print the version\n\
          \n\
-         config: one file, PREV_AI_CONFIG or the per-user config path\n\
-         (POSIX: $XDG_CONFIG_HOME/prev/ai.env, else ~/.config/prev/ai.env;\n\
-         Windows: %APPDATA%\\prev\\ai.env). PREV_DICTS is the search path for\n\
+         config: one file, PREV_AI_CONFIG or the per-user path\n\
+         (POSIX: ($XDG_CONFIG_HOME or ~/.config)/prev/prev.env;\n\
+         Windows: %APPDATA%\\prev\\prev.env). PREV_DICTS is the search path for\n\
          bare names and PREV_GROUP the subset to load. A key is written as\n\
          PREV_AI_KEY=${{NAME}} and ${{NAME}} is read from the environment, then\n\
          from $PREV_SECRETS, ~/.secrets/env or ~/.config/prev/secrets.env"
@@ -1378,27 +1378,16 @@ fn spawn_watcher(dirs: Vec<(PathBuf, Vec<usize>)>, tx: broadcast::Sender<String>
     });
 }
 
-/// One config file per user. The explicit flag and `PREV_AI_CONFIG` win, then
-/// the per-user config file. Nothing in the working directory is consulted: a
-/// stray `prev.env` in someone else's tree must not choose the endpoint that
-/// receives the key.
+/// The one config file. The explicit flag and `PREV_AI_CONFIG` still win; the
+/// default is `<config dir>/prev/prev.env`, where the config dir is
+/// `$XDG_CONFIG_HOME` or `~/.config` on POSIX and `%APPDATA%` on Windows.
+/// Nothing else is consulted: no working-directory file, no `/etc` copy, no
+/// legacy `ai.env`. One path decides the endpoint that receives the key.
 fn default_ai_config() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    // One file, found by both platforms without a symlink: the machine-wide
-    // location first, then the per-user one. The working directory is never
-    // consulted, so a stray prev.env in someone else's tree cannot choose the
-    // endpoint that receives the key.
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if cfg!(windows) {
-        if let Some(programdata) = std::env::var_os("PROGRAMDATA") {
-            candidates.push(PathBuf::from(programdata).join("prev").join("prev.env"));
-        }
-    } else {
-        candidates.push(PathBuf::from("/etc/prev/prev.env"));
-    }
-    let user_base = std::env::var_os("APPDATA")
+    let base = std::env::var_os("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let home = std::env::var_os("HOME")
@@ -1409,11 +1398,8 @@ fn default_ai_config() -> Option<PathBuf> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".config"))
         });
-    // `ai.env` is the old name and still works; `prev.env` is the one name for
-    // dictionaries and AI alike.
-    candidates.push(user_base.join("prev").join("prev.env"));
-    candidates.push(user_base.join("prev").join("ai.env"));
-    candidates.into_iter().find(|path| path.is_file())
+    let path = base.join("prev").join("prev.env");
+    path.is_file().then_some(path)
 }
 
 #[actix_web::main]

@@ -30,17 +30,14 @@ prev ~/Dictionaries            # 递归加载目录下所有 .mdx
 
 ### 默认词典目录
 
-配置文件只有一个，`prev` 自己找到，不需要软链。查找顺序：
+配置文件只有一个，`prev` 只读一个默认路径，不需要软链：
 
-| 顺序 | Linux | Windows |
-|---|---|---|
-| 1 | `--ai-config FILE` | 同 |
-| 2 | `$PREV_AI_CONFIG` | 同 |
-| 3 | `/etc/prev/prev.env` | `%PROGRAMDATA%\prev\prev.env` |
-| 4 | `$XDG_CONFIG_HOME/prev/prev.env`（默认 `~/.config`） | `%APPDATA%\prev\prev.env` |
-| 5 | 同名 `ai.env`，兼容旧名 | 同 |
+| 平台 | 路径 |
+|---|---|
+| Linux | `$XDG_CONFIG_HOME/prev/prev.env`，未设置 `XDG_CONFIG_HOME` 时是 `~/.config/prev/prev.env` |
+| Windows | `%APPDATA%\prev\prev.env` |
 
-工作目录**不参与**查找，避免别人目录里的 `prev.env` 决定密钥发往哪。词典与 AI 写在同一个文件里：
+`--ai-config FILE` 或环境变量 `PREV_AI_CONFIG` 可以指向别的文件，二者优先。工作目录、`/etc/prev`、旧名 `ai.env` 都不参与查找，避免别人目录里的 `prev.env` 决定密钥发往哪。词典与 AI 写在同一个文件里：
 
 ```sh
 PREV_DICTS=/usr/share/prev/dicts
@@ -236,11 +233,12 @@ prev -d "穷困的诗人写得更好" --json --ai-config prev.env
 
 ### 配置
 
-复制模板，改 URL、模型和密钥来源：
+复制模板到默认位置，改 URL、模型和密钥来源：
 
 ```sh
-cp prev.env.example prev.env
-prev dictionary.mdx --ai-config prev.env
+mkdir -p ~/.config/prev
+cp prev.env.example ~/.config/prev/prev.env
+prev dictionary.mdx
 ```
 
 模板在仓库根目录：
@@ -256,15 +254,11 @@ export MOXUNA_API_KEY=sk-...
 PREV_AI_KEY=${MOXUNA_API_KEY}
 ```
 
-不传 `--ai-config` 时，启动会依次找：
-
-1. 环境变量 `PREV_AI_CONFIG` 指向的文件
-2. 当前目录的 `prev.env`
-3. `%APPDATA%\prev\ai.env`，或 `$XDG_CONFIG_HOME/prev/ai.env`
+不传 `--ai-config` 时只读一个默认文件：`$XDG_CONFIG_HOME/prev/prev.env`（默认 `~/.config/prev/prev.env`），Windows 是 `%APPDATA%\prev\prev.env`。环境变量 `PREV_AI_CONFIG` 指向的文件优先。
 
 真实 `PREV_AI_*` 环境变量会覆盖文件里的同名项，方便容器或 systemd 临时改配置。
 
-`PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。单次 provider 调用超时固定 15 秒，不重试。
+`PREV_AI_URL` 与 `PREV_AI_MODEL` 任一为空即视为未配置。任何 OpenAI 兼容的 `chat/completions` 端点都行（本地 Ollama、vLLM、各家云服务）。单次 provider 调用默认 120 秒超时，`PREV_AI_TIMEOUT` 可设 5–600 秒；只有传输失败会重试一次。
 
 `PREV_AI_REASONING` 会作为 `reasoning_effort` 同时发给两轮请求。DeepSeek 这类推理模型不关思考时会先把 token 花在 `reasoning_content` 上，正文为空；用这类模型时设成 `none`。
 
