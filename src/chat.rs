@@ -186,9 +186,14 @@ fn run_chat(
 ) {
     let started = std::time::Instant::now();
     log::begin_request();
+    let question = input.turns.last().map(|turn| turn.content.clone()).unwrap_or_default();
     log::event("request", json!({
-        "question": input.turns.last().map(|turn| turn.content.clone()).unwrap_or_default(),
-        "turns": input.turns.len(),
+        "question": question,
+        // The whole client context, so a replay does not need the browser.
+        "turns": input.turns
+            .iter()
+            .map(|turn| json!({"role": turn.role, "content": turn.content}))
+            .collect::<Vec<_>>(),
         "model": cfg.model.clone(),
         "dicts": dicts
             .iter()
@@ -356,6 +361,9 @@ fn run_chat(
                 "ms": took.as_millis() as u64,
                 "args": call.args,
                 "summary": outcome.summary.clone(),
+                // The full result the model saw; a digest alone cannot answer
+                // why an entry was missing.
+                "result": outcome.result.clone(),
                 "total": digest["total"].clone(),
                 "offset": digest["offset"].clone(),
                 "has_more": digest["has_more"].clone(),

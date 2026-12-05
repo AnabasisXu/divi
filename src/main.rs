@@ -1087,8 +1087,10 @@ fn group_dir() -> PathBuf {
     base.join("prev").join("groups")
 }
 
-/// One group: either an existing file, or `NAME.txt` under `group_dir()`.
-fn load_group(spec: &str) -> Result<Vec<String>, String> {
+/// One group: an existing file, `NAME.txt` under `group_dir()`, or a single
+/// dictionary name resolved under the configured dictionary directories. The
+/// last form is how a subset loads without a group file.
+fn load_group(spec: &str, dict_dirs: &[PathBuf]) -> Result<Vec<String>, String> {
     let direct = PathBuf::from(spec);
     let file = if direct.is_file() {
         direct
@@ -1096,6 +1098,12 @@ fn load_group(spec: &str) -> Result<Vec<String>, String> {
         let dir = group_dir();
         let named = dir.join(format!("{spec}.txt"));
         if !named.is_file() {
+            if let Some(hit) = resolve_inputs(vec![spec.to_string()], dict_dirs)
+                .into_iter()
+                .find(|path| Path::new(path).is_file())
+            {
+                return Ok(vec![hit]);
+            }
             return Err(missing_group(spec, &dir));
         }
         named
@@ -1192,6 +1200,26 @@ fn configured_dicts(explicit: Option<&Path>, default: Option<&Path>) -> Vec<Path
         raw = Some(value);
     }
     raw.map(|list| std::env::split_paths(&list).collect())
+        .unwrap_or_default()
+}
+
+/// `PREV_GROUP` from the config file, then the real environment: a path list
+/// of group files, group names, directories, or dictionary names.
+fn configured_groups(config: Option<&Path>) -> Vec<String> {
+    let mut raw: Option<String> = None;
+    if let Some(path) = config {
+        if let Ok(text) = fs::read_to_string(path) {
+            for (key, value) in ai::parse_env(&text) {
+                if key == "PREV_GROUP" {
+                    raw = Some(value);
+                }
+            }
+        }
+    }
+    if let Ok(value) = std::env::var("PREV_GROUP") {
+        raw = Some(value);
+    }
+    raw.map(|list| std::env::split_paths(&list).map(|p| p.to_string_lossy().into_owned()).collect())
         .unwrap_or_default()
 }
 
@@ -1424,8 +1452,17 @@ async fn main() -> std::io::Result<()> {
             std::process::exit(2);
         }
     }
+    // The config file supplies the dictionary search path, so `prev` and
+    // `prev ask --q ...` work from any directory once it is set. Its groups
+    // let the user pick a subset instead of the whole directory.
+    let default_config = default_ai_config();
+    let config_path = ai_config_path.clone().or_else(|| default_config.clone());
+    let dict_dirs = configured_dicts(ai_config_path.as_deref(), default_config.as_deref());
+    if groups.is_empty() {
+        groups = configured_groups(config_path.as_deref());
+    }
     for spec in &groups {
-        match load_group(spec) {
+        match load_group(spec, &dict_dirs) {
             Ok(paths) => inputs.extend(paths),
             Err(e) => {
                 eprintln!("prev: {e}");
@@ -1433,11 +1470,6 @@ async fn main() -> std::io::Result<()> {
             }
         }
     }
-    // The config file supplies the dictionary search path, so `prev` and
-    // `prev ask --q ...` work from any directory once it is set.
-    let default_config = default_ai_config();
-    let config_path = ai_config_path.clone().or_else(|| default_config.clone());
-    let dict_dirs = configured_dicts(ai_config_path.as_deref(), default_config.as_deref());
     if inputs.is_empty() {
         if dict_dirs.is_empty() {
             usage();
@@ -1499,6 +1531,7 @@ async fn main() -> std::io::Result<()> {
             println!("prev: AI config {}", path.display());
         }
     }
+    log::set_role(if ask || rev { "cli" } else { "web" });
     if let Some(path) = log::path_display() {
         println!("prev: log {path}");
     }
@@ -1806,9 +1839,25 @@ mod tests {
         assert_eq!(rw(body), body);
     }
 
-    /// `dict_base` writes the route and `dict_from_referer` reads it back; a
-    /// change to one without the other would silently break root-absolute
-    /// resources, so the pair is pinned together.
+    /// A group may be a dictionary name; that is how a subset loads without a
+    /// group file.
+    #[test]
+    fn a_group_can_name_one_dictionary() {
+        let dir = std::env::temp_dir().join(format!("prev-group-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.mdx");
+        let target = dir.join("成语词典.mdx");
+        fs::copy(&fixture, &target).unwrap();
+
+        let got = load_group("成语词典", std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(got, vec![target.to_string_lossy()]);
+        let got = load_group("成语词典.mdx", std::slice::from_ref(&dir)).unwrap();
+        assert_eq!(got, vec![target.to_string_lossy()]);
+        assert!(load_group("no such word", std::slice::from_ref(&dir)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bare_names_resolve_under_configured_dirs() {
         let dir = std::env::temp_dir().join(format!("prev-resolve-{}", std::process::id()));
@@ -1836,6 +1885,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// `dict_base` writes the route and `dict_from_referer` reads it back; a
+    /// change to one without the other would silently break root-absolute
+    /// resources, so the pair is pinned together.
     #[test]
     fn dict_route_round_trips() {
         for base in ["", "/mdx-preview", "/deep/nested"] {

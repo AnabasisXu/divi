@@ -44,6 +44,28 @@ prev ask 成语词典 --q "..."      # 裸名按 PREV_DICTS 的顺序查找，.m
 
 取值是平台路径列表（Linux 用 `:` 分隔），可以写目录也可以写单个 `.mdx`。裸名解析只在输入不是已存在的路径时发生，显式路径永远优先；同名取第一个匹配。真实环境变量 `PREV_DICTS` 覆盖配置文件里的值。
 
+### 只加载一个子集（群组）
+
+`PREV_DICTS` 只定义「去哪找」，加载什么由 `PREV_GROUP` 决定。目录会整目录递归加载，所以想只开几本时写群组：
+
+```sh
+PREV_DICTS=/usr/share/prev/dicts
+
+# 只加载一本：直接写词典名（.mdx 可省），在 PREV_DICTS 里查找
+PREV_GROUP=成语词典
+
+# 加载多本：一行一个词典名或路径的 .txt，路径列表用冒号分隔
+PREV_GROUP=/etc/prev/idioms.txt:/etc/prev/english.txt
+```
+
+```sh
+prev                                  # 只加载群组里的词典
+prev ask --q "穷困的诗人写得更好"      # 对话也用同一子集
+prev -g 成语词典                 # 命令行临时指定，覆盖 PREV_GROUP
+```
+
+群组项可以是三样东西，按顺序判断：已存在的文件（组文件本身）、`$PREVIEW_GROUP_DIR/NAME.txt`、`PREV_DICTS` 里的词典名。命令行给了 `-g` 就忽略 `PREV_GROUP`；两者都是与位置参数叠加。
+
 ```sh
 prev a.mdx b.mdx --port 8080 --base ""
 ```
@@ -67,7 +89,7 @@ prev <path>... [-g GROUP]... [--port N] [--base PATH]
 - 前缀可以是 `mdx-preview`、`/mdx-preview/` 等写法，自动规范化
 - 环境变量 `PREVIEW_BASE` 提供默认值，`--base` 覆盖它
 - 目录递归不跟随符号链接目录；同一文件重复给出只加载一次；解析失败的词典跳过并打印原因
-- **群组**：`-g NAME` 读取 `NAME.txt`，一行一个路径，`#` 起注释，相对路径按组文件所在目录解析；`-g ./path/file.txt` 也可直接给文件。组文件默认放在 `$PREVIEW_GROUP_DIR`，未设置时 Windows 取 `%APPDATA%\prev\groups`、POSIX 取 `$XDG_CONFIG_HOME/prev/groups`。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束
+- **群组**：`-g NAME` 读取 `NAME.txt`，一行一个路径，`#` 起注释，相对路径按组文件所在目录解析；`-g ./path/file.txt` 也可直接给文件；`-g 成语词典` 直接选中 `PREV_DICTS` 下的一本词典。组文件默认放在 `$PREVIEW_GROUP_DIR`，未设置时 Windows 取 `%APPDATA%\prev\groups`、POSIX 取 `$XDG_CONFIG_HOME/prev/groups`。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束
 
 ### 命令行反查
 
@@ -238,7 +260,33 @@ AI 查释义走 `search_glosses`，每本词典第一次调用时建一张「字
 
 `search_glosses` 还接受 `also` 数组，要求多个词同时出现在同一释义里，例如 `text=穷`、`also=[说话]`，一次求出交集，省掉两轮搜索后模型自己比对。
 
-`PREV_AI_TIMEOUT` 设单轮 provider 超时秒数，默认 120，范围 5 到 600。连接类错误自动重试一次，超时不重试。日志是 JSONL，一行一个事件，写在可执行文件旁边的 `prev.log`（通常是 `prev/prev.log`），可用 `PREV_AI_LOG` 指定路径。启动时控制台会打印实际路径。不要再用 `> prev.log 2>&1` 重定向控制台，那会和管理日志写同一个文件；控制台输出请重定向到别的文件。
+`PREV_AI_TIMEOUT` 设单轮 provider 超时秒数，默认 120，范围 5 到 600。连接类错误自动重试一次，超时不重试。
+
+### 日志
+
+日志是 JSONL，一行一个事件，写在可执行文件旁边，文件名按用途区分：
+
+| 用途 | 文件名 | 例子 |
+|---|---|---|
+| 命令行（`ask`、`rev`） | `cli.log` | `/usr/local/bin/cli.log` |
+| 网页服务 | `web.log` | `/root/work/deploy/web.log` |
+
+`PREV_AI_LOG` 可指定完整路径，此时按该路径写，不再按用途分名。启动时会打印实际路径。不要用 `> prev.log 2>&1` 重定向控制台输出，那会和管理日志写同一个文件。
+
+日志文件权限 `0600`，因为里面是完整问答。一次问答记录这些事件，用 `req` 字段串起来：
+
+| 事件 | 记录内容 |
+|---|---|
+| `request` | 问题全文、完整的对话轮次（`role` + `content`）、模型名、本次加载的词典清单与词条数 |
+| `chat` | 每轮 provider 调用的 `tool_choice`、工具调用数、耗时 |
+| `tool` | 工具名、参数、状态、耗时、摘要，以及模型看到的完整 `result` |
+| `round` | 已执行调用数、是否检索、是否命中、是否继续、漏掉的词、上一轮回顾 |
+| `provider` | 每次 HTTP 尝试的阶段、耗时、结果 |
+| `answer` | 回答全文、去重后的引用、`rounds`、`tools`、`ttft_ms`、`total_ms` |
+| `fail` | 失败阶段、错误分类、是否已有部分输出 |
+| `startup` | 版本、构建时间、是否配置了 AI、词典清单 |
+
+同一个 `req` 的所有行构成一次完整问答，可以直接重放：`request.turns` 是模型收到的上下文，`tool.result` 是每个工具返回的原文。
 
 每个请求先写一条 `request`，带 `req`、问题原文、模型和词典清单；之后同一请求的 `chat`、`provider`、`tool`、`round`、`answer`、`fail` 都重复这个 `req`，所以并发对话和 CLI 运行也能从同一个文件里拆开。
 
