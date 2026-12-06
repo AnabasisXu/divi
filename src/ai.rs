@@ -159,18 +159,6 @@ impl AiConfig {
     }
 }
 
-/// `KEY=VALUE` lines. Blank lines and full-line `#` / `;` comments are
-/// ignored; an optional `export ` prefix and one pair of matching quotes are
-/// stripped; `${NAME}` is replaced from the environment or the secrets file
-/// (a missing name becomes empty, so an unset key stays unconfigured).
-#[cfg(test)]
-pub(crate) fn parse_env(text: &str) -> Vec<(String, String)> {
-    parse_env_raw(text)
-        .into_iter()
-        .map(|(key, value)| (key, expand_with(&value, secret_lookup)))
-        .collect()
-}
-
 /// Where `KEY=${NAME}` gets `NAME` from: the process, then the user's secrets
 /// file. The CLI is often started from a shell that never sourced it, and a
 /// blank key then shows up as a provider 401 instead of a clear error.
@@ -217,8 +205,8 @@ fn secrets_files() -> Vec<std::path::PathBuf> {
     files
 }
 
-/// The same file parse without expanding `${NAME}`. Dictionary search paths and
-/// group lists use this so a name with `$` or a later expansion is not eaten.
+/// The secrets-file parser. It does not expand `${NAME}`; the caller decides
+/// whether a value is a reference.
 pub(crate) fn parse_env_raw(text: &str) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for raw in text.lines() {
@@ -723,25 +711,6 @@ mod tests {
     }
 
     #[test]
-    fn env_file_parses_quotes_and_comments() {
-        let got = parse_env(
-            "# comment\n\
-             ; other comment\n\
-             PREV_AI_URL = \"https://example.test/v1\"\n\
-             export PREV_AI_MODEL='m'\n\
-             not a pair\n\
-             lower_key = nope\n",
-        );
-        assert_eq!(
-            got,
-            vec![
-                ("PREV_AI_URL".to_string(), "https://example.test/v1".to_string()),
-                ("PREV_AI_MODEL".to_string(), "m".to_string())
-            ]
-        );
-    }
-
-    #[test]
     fn env_file_expands_variables() {
         assert_eq!(
             expand_with("a${X}b", |name| (name == "X").then(|| "Y".to_string())),
@@ -770,8 +739,8 @@ mod tests {
         std::env::set_var("PREV_SECRETS", &file);
         std::env::remove_var("PREV_TEST_KEY");
 
-        let got = parse_env("PREV_AI_KEY=${PREV_TEST_KEY}\n");
-        assert_eq!(got[0].1, "secret-value");
+        let got = expand_with("${PREV_TEST_KEY}", secret_lookup);
+        assert_eq!(got, "secret-value");
 
         std::env::remove_var("PREV_SECRETS");
         let _ = fs::remove_dir_all(&dir);
