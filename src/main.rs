@@ -9,12 +9,14 @@
 mod ai;
 mod aitools;
 mod chat;
+mod cli;
 mod config;
 mod dict;
 mod gloss;
 mod log;
 mod mdict;
 mod reverse;
+mod state;
 mod term_render;
 mod text;
 
@@ -26,6 +28,7 @@ use dict::{is_hot_reloadable, Dict, ResourceLookup};
 use futures_util::StreamExt;
 use mdict::open;
 use serde_json::{json, Value};
+use state::AppState;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::IsTerminal;
@@ -99,20 +102,6 @@ fn rand_index(n: usize) -> usize {
         .map(|d| d.as_secs() ^ (d.subsec_nanos() as u64))
         .unwrap_or(0);
     (seed % n as u64) as usize
-}
-
-pub(crate) struct AppState {
-    /// Shared so a handler can move one dictionary onto the blocking pool while
-    /// the async worker keeps serving other requests.
-    pub(crate) dicts: Vec<Arc<Dict>>,
-    pub(crate) tx: broadcast::Sender<String>,
-    /// Ceiling on in-flight conversations. An abandoned request keeps a
-    /// blocking thread until the provider timeout, so the count is capped
-    /// rather than queued.
-    pub(crate) ai_slots: Arc<Semaphore>,
-    /// Loaded once from --ai-config or the default file, then overridden by
-    /// PREV_AI_* environment variables.
-    pub(crate) ai_config: Option<AiConfig>,
 }
 
 /// The shell page is base-agnostic: links are relative and the mount prefix is
@@ -1563,24 +1552,25 @@ async fn main() -> std::io::Result<()> {
             _ => inputs.push(a),
         }
     }
-    // The shape follows the arguments: a question, a ranked lookup, a single
-    // existing word, or the server. Nothing here needs a subcommand word.
-    let reverse_mode = !gloss_groups.iter().all(Vec::is_empty);
-    let ask = describe.is_some();
-    if reverse_mode && ask {
-        eprintln!("prev: -d asks a question and --gloss ranks terms; pick one");
-        std::process::exit(2);
-    }
-    // One bare word that is not a file is a lookup, not a dictionary to serve.
-    let mut word_query: Option<String> = None;
-    if !reverse_mode && !ask && !service_mode && inputs.len() == 1 {
-        let only = &inputs[0];
-        if !Path::new(only).exists() {
-            word_query = Some(only.clone());
-            inputs.clear();
+    // The shape follows the arguments. The resolver owns precedence and
+    // conflicts, so the rest of `main` matches on one value.
+    let mode = match cli::resolve_mode(
+        service_mode,
+        &inputs,
+        describe.as_deref(),
+        gloss_groups,
+        head_terms,
+        limit,
+    ) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("prev: {message}");
+            std::process::exit(2);
         }
+    };
+    if matches!(&mode, cli::Mode::Lookup(_)) {
+        inputs.clear();
     }
-    let lookup_mode = word_query.is_some();
     // Colour only reaches a terminal; a pipe keeps the plain shape that
     // scripts and `--json` read. `--color` / `--no-color` override.
     let color = color_flag.unwrap_or_else(|| {
@@ -1635,7 +1625,7 @@ async fn main() -> std::io::Result<()> {
             }
         }
     }
-    if inputs.is_empty() && word_query.is_none() {
+    if inputs.is_empty() && !matches!(&mode, cli::Mode::Lookup(_)) {
         if dict_dirs.is_empty() {
             usage();
         }
@@ -1674,7 +1664,7 @@ async fn main() -> std::io::Result<()> {
 
     // A lookup prints just the entry: startup details would be noise on
     // stderr and break scripts that read the result. The server keeps them.
-    let cli_mode = ask || reverse_mode || lookup_mode;
+    let cli_mode = !matches!(&mode, cli::Mode::Serve);
     let banner = if dicts.len() == 1 {
         format!(
             "prev: {} headwords from {}",
@@ -1725,11 +1715,11 @@ async fn main() -> std::io::Result<()> {
             .collect::<Vec<_>>(),
     }));
 
-    if let Some(word) = word_query {
-        std::process::exit(run_lookup(&dicts, &word, json_out, color));
+    if let cli::Mode::Lookup(word) = &mode {
+        std::process::exit(run_lookup(&dicts, word, json_out, color));
     }
 
-    if ask {
+    if let cli::Mode::Ask(question) = &mode {
         let Some(cfg) = ai_config.clone() else {
             eprintln!("prev: ai provider not configured");
             std::process::exit(1);
@@ -1737,7 +1727,7 @@ async fn main() -> std::io::Result<()> {
         let ok = chat::ask(
             &cfg,
             &dicts,
-            describe.as_deref().unwrap_or(""),
+            question,
             json_out,
             &mut std::io::stdout(),
             &mut std::io::stderr(),
@@ -1745,17 +1735,17 @@ async fn main() -> std::io::Result<()> {
         std::process::exit(if ok { 0 } else { 1 });
     }
 
-    if reverse_mode {
+    if let cli::Mode::Reverse(args) = &mode {
         // A search needs the body index; building it here keeps the reported
         // search time free of the build.
         for dict in &dicts {
             let _ = dict.gloss();
         }
         let plan = reverse::Plan {
-            groups: gloss_groups,
-            head: head_terms,
+            groups: args.groups.clone(),
+            head: args.head.clone(),
         };
-        run_reverse(&dicts, plan, None, limit, json_out, color);
+        run_reverse(&dicts, plan, None, args.limit, json_out, color);
         std::process::exit(0);
     }
 

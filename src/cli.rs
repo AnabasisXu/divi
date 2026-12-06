@@ -1,0 +1,125 @@
+//! Command-line mode resolution.
+//!
+//! Flags are parsed in `main`; this module turns the parsed fields into one
+//! command. Keeping the mode as an enum stops boolean combinations from
+//! deciding behavior.
+
+use std::path::Path;
+
+pub(crate) enum Mode {
+    Serve,
+    Lookup(String),
+    Ask(String),
+    Reverse(ReverseArgs),
+}
+
+pub(crate) struct ReverseArgs {
+    pub(crate) groups: Vec<Vec<String>>,
+    pub(crate) head: Vec<String>,
+    pub(crate) limit: usize,
+}
+
+pub(crate) fn resolve_mode(
+    service: bool,
+    inputs: &[String],
+    describe: Option<&str>,
+    gloss_groups: Vec<Vec<String>>,
+    head_terms: Vec<String>,
+    limit: usize,
+) -> Result<Mode, String> {
+    let reverse = !gloss_groups.iter().all(Vec::is_empty);
+    if service {
+        if describe.is_some() {
+            return Err("service does not accept -d".to_string());
+        }
+        if reverse {
+            return Err("service does not accept --gloss".to_string());
+        }
+        return Ok(Mode::Serve);
+    }
+    if reverse && describe.is_some() {
+        return Err("-d asks a question and --gloss ranks terms; pick one".to_string());
+    }
+    if let Some(question) = describe {
+        return Ok(Mode::Ask(question.to_string()));
+    }
+    if reverse {
+        return Ok(Mode::Reverse(ReverseArgs {
+            groups: gloss_groups,
+            head: head_terms,
+            limit,
+        }));
+    }
+    if inputs.len() == 1 {
+        let only = &inputs[0];
+        if Path::new(only).exists() {
+            return Ok(Mode::Serve);
+        }
+        if looks_like_path(only) {
+            return Err(format!("no such file or directory: {only}"));
+        }
+        return Ok(Mode::Lookup(only.clone()));
+    }
+    Ok(Mode::Serve)
+}
+
+/// A missing argument that names a dictionary should report the path, not
+/// silently turn into a headword query. Bare words, dots inside a word, and
+/// other headwords stay lookups.
+fn looks_like_path(raw: &str) -> bool {
+    let path = Path::new(raw);
+    if path.components().count() > 1 {
+        return true;
+    }
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("mdx") | Some("mdd")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn bare_word_is_a_lookup() {
+        assert!(matches!(
+            resolve_mode(false, &inputs(&["穷而后工"]), None, Vec::new(), Vec::new(), 5),
+            Ok(Mode::Lookup(word)) if word == "穷而后工"
+        ));
+    }
+
+    #[test]
+    fn missing_dictionary_path_is_an_error() {
+        assert!(
+            resolve_mode(false, &inputs(&["missing.mdx"]), None, Vec::new(), Vec::new(), 5)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn service_ignores_a_bare_word() {
+        assert!(matches!(
+            resolve_mode(true, &inputs(&["穷而后工"]), None, Vec::new(), Vec::new(), 5),
+            Ok(Mode::Serve)
+        ));
+    }
+
+    #[test]
+    fn service_conflicts_with_a_question() {
+        assert!(resolve_mode(true, &[], Some("问题"), Vec::new(), Vec::new(), 5).is_err());
+    }
+
+    #[test]
+    fn question_conflicts_with_gloss() {
+        let groups = vec![vec!["穷".to_string()]];
+        assert!(resolve_mode(false, &[], Some("问题"), groups, Vec::new(), 5).is_err());
+    }
+}

@@ -8,7 +8,7 @@ use crate::ai::{self, AiConfig, AiError};
 use crate::aitools::{self, Citation};
 use crate::dict::Dict;
 use crate::log;
-use crate::AppState;
+use crate::state::AppState;
 use actix_web::web::Bytes;
 use actix_web::{post, web, HttpResponse};
 use serde_json::{json, Value};
