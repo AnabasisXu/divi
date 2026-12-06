@@ -1,0 +1,34 @@
+# prev 0.2.5
+
+不联网，按意思找词。
+
+## 亮点
+
+- `prev 穷而后工`：终端直接读词条，按词典自带 CSS 排版，保留颜色、缩进和标签。
+- `prev -s 穷 --gloss 迟钝 -n 5`：离线按意思找词。第一次建正文索引约 3 秒，之后单次不到 1 毫秒。
+- `prev -d "..."`：把词典作为只读工具交给模型，答案带引用。不配置 provider 时完全离线。
+- 一个二进制，没有 Node，没有 CDN，运行时不下载资源。
+
+## 安装
+
+从 [Releases](https://github.com/AnabasisXu/prev/releases) 下载对应平台的二进制，或者自己构建：
+
+```sh
+cargo build --release
+prev dictionary.mdx
+```
+
+## 0.2.2 之后
+
+- CLI 查词、`-d` 问答、`-s --gloss` 反查。
+- 终端 CSS 渲染与颜色策略。
+- `prev.yml` 单配置文件、`groups:`、`-g`、`PREV_DICTS`。
+- AI 对话面板、会话记录、引用跳转。
+- `--json`、日志、导出、正则搜索。
+
+## 已知限制
+
+- LZO 压缩的词典不支持。词头能列出，打开词条返回 `INDEX_ERROR: LZO compression is not supported`。
+- `Encrypted=1/3` 的词典拒绝加载。
+- 终端只读 CSS 的前景色、粗体、斜体、下划线、删除线、隐藏和块级。不画背景色，不做布局。
+- AI 需要 OpenAI 兼容端点，默认关闭。

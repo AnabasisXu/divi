@@ -4,15 +4,19 @@
 [![release](https://img.shields.io/github/v/release/AnabasisXu/prev?display_name=tag)](https://github.com/AnabasisXu/prev/releases)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
 
-单文件 MDict（`.mdx` / `.mdd`）浏览器，inspired by [Preview - 修改MDX CSS的神器，支持CSSJS实时预览](https://forum.freemdict.com/t/topic/1251)
+单文件 MDict（`.mdx` / `.mdd`）浏览器。一个二进制，离线打开词典：浏览器看词条，终端查词，按意思找词。
+
+<img src="docs/assets/prev-cli.gif" width="900" alt="终端查词与离线反查演示">
+
+```sh
+prev dictionary.mdx          # 浏览器：词表、词条、多词典
+prev 穷而后工                 # 终端：按词典自带 CSS 排版
+prev -s 穷 --gloss 迟钝 -n 5  # 按意思找词，离线
+```
+
+终端命令读取 `prev.yml` 里的词典组，配置见[快速开始](#快速开始)。只有一本词典时，用 `prev dictionary.mdx` 起网页。
 
 <img src="docs/screenshot.png" width="900" alt="prev 界面截图">
-
-## 与 Preview 的关系
-
-本项目起源于对 Preview 0.1.8 的静态逆向与协议重建：沿用它的路由家族（`/api/parser`、`/api/item`、`/api/lookup`、`/api/v1/ws/`、`/dist`）、WebSocket RPC 与词条模板占位符，之后重写解析器、改为单文件 CLI，并加入多词典与惰性索引。反编译无法恢复原版源码，函数体是重建的。
-
-当前版本**尚未**对齐 Preview 的能力：拼写提示下拉、多端搜索结果同步（这里只同步“打开词条”）；随机词头由 F5 触发，刷新页面不会自动换词。同目录 CSS/JS 热更新与 `entry://` / `sound://` 链接改写已经补上（见「实现要点」）。
 
 ## 快速开始
 
@@ -536,6 +540,8 @@ python3 tests/smoke.py target/release/prev /path/to/sample.mdx
 
 ## 更新记录
 
+- **0.2.5**：CLI 查词按词典自带 CSS 渲染终端文本；`prev -d` 与网页共用 AI 工具循环；`prev -s --gloss` 离线按意思找词；配置文件合并为 `prev.yml` 并支持 `groups:`；补 `--json`、`-g`、`--color`、日志与导出。
+- **0.2.2**：`--version` 打印构建时间；修复 Surfingkeys 抢焦点、切换词典后光标不回搜索框、选择器方向键与 Enter。
 - **0.2.1**：新增 `prev --version` / `-V`；Linux 增加静态 musl 产物（老发行版可直接运行）；采用 MIT OR Apache-2.0 双许可；tag push 由 CI 自动构建并发布 release。
 - **0.2.0**：一次加载多部词典（`.mdx` 文件或目录，递归含子目录）；接口按词典命名空间化并加入词典切换器；词表索引按词典惰性构建，目录模式启动为毫秒级；跳转条改为等距覆盖并随左栏宽度自适应；点击词条后焦点回到外壳，Surfingkeys 继续可用；支持同目录 CSS/JS 覆盖与保存后热重载，`entry://` / `sound://` 链接触发词条与资源跳转；损坏的 `.mdx` / `.mdd` 报错并跳过而不是崩溃。
 - **0.1.0**：首个版本，单文件 MDX/MDD 预览器。
@@ -550,7 +556,14 @@ src/static/site.css     外壳样式
 src/static/item.html    词条模板（通用排版 + 资源 base）
 tests/smoke.py          HTTP/WS 冒烟测试
 docs/plans/             设计与实施计划
+docs/assets/            终端演示与截图
 ```
+
+## 与 Preview 的关系
+
+本项目起源于对 [Preview](https://forum.freemdict.com/t/topic/1251) 0.1.8 的静态逆向与协议重建：沿用它的路由家族（`/api/parser`、`/api/item`、`/api/lookup`、`/api/v1/ws/`、`/dist`）、WebSocket RPC 与词条模板占位符，之后重写解析器、改为单文件 CLI，并加入多词典与惰性索引。反编译无法恢复原版源码，函数体是重建的。
+
+当前版本**尚未**对齐 Preview 的能力：拼写提示下拉、多端搜索结果同步（这里只同步“打开词条”）；随机词头由 F5 触发，刷新页面不会自动换词。同目录 CSS/JS 热更新与 `entry://` / `sound://` 链接改写已经补上（见「实现要点」）。
 
 ## 许可证
 
