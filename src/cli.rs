@@ -56,16 +56,17 @@ pub(crate) fn resolve_mode(
             return Ok(Mode::Serve);
         }
         if looks_like_path(only) {
-            return Err(format!("no such file or directory: {only}"));
+            // Keep a missing dictionary path a path. The loader reports it and
+            // exits 1; turning it into a headword hides the spelling mistake.
+            return Ok(Mode::Serve);
         }
         return Ok(Mode::Lookup(only.clone()));
     }
     Ok(Mode::Serve)
 }
 
-/// A missing argument that names a dictionary should report the path, not
-/// silently turn into a headword query. Bare words, dots inside a word, and
-/// other headwords stay lookups.
+/// A missing argument that names a dictionary stays a path; the loader reports
+/// it. Bare words and dots inside a word stay headword lookups.
 fn looks_like_path(raw: &str) -> bool {
     let path = Path::new(raw);
     if path.components().count() > 1 {
@@ -97,11 +98,11 @@ mod tests {
     }
 
     #[test]
-    fn missing_dictionary_path_is_an_error() {
-        assert!(
-            resolve_mode(false, &inputs(&["missing.mdx"]), None, Vec::new(), Vec::new(), 5)
-                .is_err()
-        );
+    fn missing_dictionary_path_is_not_a_word() {
+        assert!(matches!(
+            resolve_mode(false, &inputs(&["missing.mdx"]), None, Vec::new(), Vec::new(), 5),
+            Ok(Mode::Serve)
+        ));
     }
 
     #[test]
