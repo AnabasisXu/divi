@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Live AI evaluation over the idiom, profanity, and SWIFT dictionaries.
 
-Starts a private prev, asks a fixed matrix through /api/ai/chat, and checks the
+Starts a private divi, asks a fixed matrix through /api/ai/chat, and checks the
 answer text and citations. Requires an OpenAI-compatible provider; no key is
 printed or stored.
 
 Example:
   MOXUNA_API_KEY=... python3 tools/dict_ai_eval.py \
-    --binary /data/work/work-rev/target/release/prev \
+    --binary /data/work/work-rev/target/release/divi \
     --dicts /data/corpus/dicts/idiom \
             /data/corpus/dicts/machine-translate \
     --url https://jpn.cdn.moxuna.com/v1/chat/completions \
@@ -228,10 +228,10 @@ def main():
     env = dict(os.environ)
     env.update(
         {
-            "PREV_AI_URL": args.url,
-            "PREV_AI_MODEL": args.model,
-            "PREV_AI_REASONING": args.reasoning,
-            "PREV_AI_KEY": key,
+            "DIVI_AI_URL": args.url,
+            "DIVI_AI_MODEL": args.model,
+            "DIVI_AI_REASONING": args.reasoning,
+            "DIVI_AI_KEY": key,
         }
     )
     proc = subprocess.Popen(
@@ -242,7 +242,7 @@ def main():
     )
     try:
         if not wait_port(port):
-            raise SystemExit("prev did not start")
+            raise SystemExit("divi did not start")
         cases = [c for c in CASES if args.case in c["q"]] if args.case else CASES
         results = []
         failed = 0

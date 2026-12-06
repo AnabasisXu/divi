@@ -24,9 +24,9 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MIN_TIMEOUT_SECS: u64 = 5;
 const MAX_TIMEOUT_SECS: u64 = 600;
 
-/// One provider round, from `PREV_AI_TIMEOUT` (seconds) with a 120 s default.
+/// One provider round, from `DIVI_AI_TIMEOUT` (seconds) with a 120 s default.
 fn request_timeout() -> Duration {
-    timeout_from(std::env::var("PREV_AI_TIMEOUT").ok().as_deref())
+    timeout_from(std::env::var("DIVI_AI_TIMEOUT").ok().as_deref())
 }
 
 fn timeout_from(raw: Option<&str>) -> Duration {
@@ -108,7 +108,7 @@ impl AiError {
 }
 
 impl AiConfig {
-    /// Build from raw `PREV_AI_*` values with `${NAME}` expanded.
+    /// Build from raw `DIVI_AI_*` values with `${NAME}` expanded.
     pub(crate) fn from_values(
         raw: &std::collections::BTreeMap<String, String>,
         key_reference: Option<&str>,
@@ -118,11 +118,11 @@ impl AiConfig {
             .map(|(key, value)| (key.clone(), expand_with(value, secret_lookup)))
             .collect();
         let url = values
-            .get("PREV_AI_URL")
+            .get("DIVI_AI_URL")
             .map(|v| v.trim().to_string())
             .unwrap_or_default();
         let model = values
-            .get("PREV_AI_MODEL")
+            .get("DIVI_AI_MODEL")
             .map(|v| v.trim().to_string())
             .unwrap_or_default();
         if url.is_empty() || model.is_empty() {
@@ -132,9 +132,9 @@ impl AiConfig {
         // error: without this check the provider answers 401 and the reason is
         // invisible.
         if let Some(name) = key_reference {
-            if values.get("PREV_AI_KEY").map(|v| v.trim().is_empty()).unwrap_or(true) {
+            if values.get("DIVI_AI_KEY").map(|v| v.trim().is_empty()).unwrap_or(true) {
                 return Err(format!(
-                    "PREV_AI_KEY=${{{name}}} resolved to empty; export {name} or add it to {}",
+                    "DIVI_AI_KEY=${{{name}}} resolved to empty; export {name} or add it to {}",
                     secrets_files()
                         .first()
                         .map(|path| path.display().to_string())
@@ -143,11 +143,11 @@ impl AiConfig {
             }
         }
         let key = values
-            .get("PREV_AI_KEY")
+            .get("DIVI_AI_KEY")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
         let reasoning = values
-            .get("PREV_AI_REASONING")
+            .get("DIVI_AI_REASONING")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
         Ok(Some(AiConfig {
@@ -181,10 +181,10 @@ fn secret_lookup(name: &str) -> Option<String> {
     None
 }
 
-/// `PREV_SECRETS` may name one file; otherwise the usual sources are tried in
+/// `DIVI_SECRETS` may name one file; otherwise the usual sources are tried in
 /// order. A missing file is not an error, it just contributes nothing.
 fn secrets_files() -> Vec<std::path::PathBuf> {
-    if let Ok(path) = std::env::var("PREV_SECRETS") {
+    if let Ok(path) = std::env::var("DIVI_SECRETS") {
         let path = path.trim();
         if !path.is_empty() {
             return vec![std::path::PathBuf::from(path)];
@@ -197,10 +197,10 @@ fn secrets_files() -> Vec<std::path::PathBuf> {
         .unwrap_or_default();
     let mut files = vec![
         home.join(".secrets").join("env"),
-        home.join(".config").join("prev").join("secrets.env"),
+        home.join(".config").join("divi").join("secrets.env"),
     ];
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        files.push(std::path::PathBuf::from(appdata).join("prev").join("secrets.env"));
+        files.push(std::path::PathBuf::from(appdata).join("divi").join("secrets.env"));
     }
     files
 }
@@ -722,7 +722,7 @@ mod tests {
 
     #[test]
     fn env_file_expands_only_at_the_start() {
-        let got = parse_env_raw("PREV_DICTS=$1;$2\nPREV_AI_KEY=${MISSING}\n");
+        let got = parse_env_raw("DIVI_DICTS=$1;$2\nDIVI_AI_KEY=${MISSING}\n");
         assert_eq!(got[0].1, "$1;$2");
         assert_eq!(got[1].1, "${MISSING}");
     }
@@ -731,18 +731,18 @@ mod tests {
     /// name is resolved from the file, not only from the process.
     #[test]
     fn a_key_reference_resolves_from_the_secrets_file() {
-        let dir = std::env::temp_dir().join(format!("prev-secrets-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("divi-secrets-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("env");
-        fs::write(&file, "PREV_TEST_KEY=secret-value\n").unwrap();
-        std::env::set_var("PREV_SECRETS", &file);
-        std::env::remove_var("PREV_TEST_KEY");
+        fs::write(&file, "DIVI_TEST_KEY=secret-value\n").unwrap();
+        std::env::set_var("DIVI_SECRETS", &file);
+        std::env::remove_var("DIVI_TEST_KEY");
 
-        let got = expand_with("${PREV_TEST_KEY}", secret_lookup);
+        let got = expand_with("${DIVI_TEST_KEY}", secret_lookup);
         assert_eq!(got, "secret-value");
 
-        std::env::remove_var("PREV_SECRETS");
+        std::env::remove_var("DIVI_SECRETS");
         let _ = fs::remove_dir_all(&dir);
     }
 

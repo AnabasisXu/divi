@@ -73,7 +73,7 @@ pub(crate) fn set_role(role: &'static str) {
 }
 
 fn role() -> &'static str {
-    ROLE.get().copied().unwrap_or("prev")
+    ROLE.get().copied().unwrap_or("divi")
 }
 
 /// Where events are being written, for the startup banner.
@@ -87,7 +87,7 @@ fn log_path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
     }
-    if let Ok(path) = std::env::var("PREV_AI_LOG") {
+    if let Ok(path) = std::env::var("DIVI_AI_LOG") {
         let path = path.trim();
         if !path.is_empty() {
             return Some(PathBuf::from(path));

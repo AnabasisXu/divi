@@ -1115,7 +1115,7 @@ pub(crate) fn load_resources(mdx: &Path) -> Resources {
                 }
                 mdds.push(mdd);
             }
-            Err(e) => eprintln!("prev: skipping {}: {e}", path.display()),
+            Err(e) => eprintln!("divi: skipping {}: {e}", path.display()),
         }
     }
     Resources { mdds, map }

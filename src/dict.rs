@@ -228,7 +228,7 @@ mod tests {
     /// carries: replacing the .mdx/.mdd behind `d/0` must change the tag.
     #[test]
     fn fingerprint_tracks_the_files() {
-        let dir = std::env::temp_dir().join(format!("prev-fingerprint-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("divi-fingerprint-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.mdx");
         let b = dir.join("b.mdx");

@@ -8,7 +8,9 @@ use std::path::Path;
 
 pub(crate) enum Mode {
     Serve,
-    Lookup(String),
+    /// A headword, plus optional dictionary paths given on the same command
+    /// line: `divi alpha D:/dicts/finance`.
+    Lookup { word: String, paths: Vec<String> },
     Ask(String),
     Reverse(ReverseArgs),
 }
@@ -60,7 +62,28 @@ pub(crate) fn resolve_mode(
             // exits 1; turning it into a headword hides the spelling mistake.
             return Ok(Mode::Serve);
         }
-        return Ok(Mode::Lookup(only.clone()));
+        return Ok(Mode::Lookup {
+            word: only.clone(),
+            paths: Vec::new(),
+        });
+    }
+    // `divi WORD PATH...`: the first argument is the word, and every other
+    // argument must name a dictionary source. A path as the first argument
+    // keeps the serve meaning, so `divi dir1 dir2` still loads both.
+    if let Some((word, rest)) = inputs.split_first() {
+        let word_is_path =
+            Path::new(&crate::config::path_text(word)).exists() || looks_like_path(word);
+        if !word_is_path
+            && rest.iter().all(|raw| {
+                Path::new(&crate::config::path_text(raw)).exists()
+                    || looks_like_path(raw)
+            })
+        {
+            return Ok(Mode::Lookup {
+                word: word.clone(),
+                paths: rest.to_vec(),
+            });
+        }
     }
     Ok(Mode::Serve)
 }
@@ -68,7 +91,8 @@ pub(crate) fn resolve_mode(
 /// A missing argument that names a dictionary stays a path; the loader reports
 /// it. Bare words and dots inside a word stay headword lookups.
 fn looks_like_path(raw: &str) -> bool {
-    let path = Path::new(raw);
+    let normalized = crate::config::path_text(raw);
+    let path = Path::new(&normalized);
     if path.components().count() > 1 {
         return true;
     }
@@ -93,7 +117,7 @@ mod tests {
     fn bare_word_is_a_lookup() {
         assert!(matches!(
             resolve_mode(false, &inputs(&["穷而后工"]), None, Vec::new(), Vec::new(), 5),
-            Ok(Mode::Lookup(word)) if word == "穷而后工"
+            Ok(Mode::Lookup { word, .. }) if word == "穷而后工"
         ));
     }
 
@@ -109,6 +133,37 @@ mod tests {
     fn service_ignores_a_bare_word() {
         assert!(matches!(
             resolve_mode(true, &inputs(&["穷而后工"]), None, Vec::new(), Vec::new(), 5),
+            Ok(Mode::Serve)
+        ));
+    }
+
+    #[test]
+    fn word_plus_dictionary_path_is_a_lookup() {
+        let dict = env!("CARGO_MANIFEST_DIR");
+        assert!(matches!(
+            resolve_mode(false, &inputs(&["alpha", dict]), None, Vec::new(), Vec::new(), 5),
+            Ok(Mode::Lookup { word, paths })
+                if word == "alpha" && paths == vec![dict.to_string()]
+        ));
+        // Windows-style separators are a path even on a non-Windows host.
+        assert!(matches!(
+            resolve_mode(
+                false,
+                &inputs(&["alpha", r"D:\dicts\10 百科\金融"]),
+                None,
+                Vec::new(),
+                Vec::new(),
+                5
+            ),
+            Ok(Mode::Lookup { word, .. }) if word == "alpha"
+        ));
+    }
+
+    #[test]
+    fn two_directories_still_serve() {
+        let dict = env!("CARGO_MANIFEST_DIR");
+        assert!(matches!(
+            resolve_mode(false, &inputs(&[dict, dict]), None, Vec::new(), Vec::new(), 5),
             Ok(Mode::Serve)
         ));
     }

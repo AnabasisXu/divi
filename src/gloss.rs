@@ -102,7 +102,7 @@ impl GlossIndex {
             Some(index) => {
                 let postings: usize = index.postings.values().map(Vec::len).sum();
                 eprintln!(
-                    "prev: gloss index {}: {} entries, {} postings, {} ms",
+                    "divi: gloss index {}: {} entries, {} postings, {} ms",
                     dict.name,
                     index.entries,
                     postings,
@@ -110,7 +110,7 @@ impl GlossIndex {
                 );
             }
             None => eprintln!(
-                "prev: gloss index {} abandoned after {} ms (postings budget)",
+                "divi: gloss index {} abandoned after {} ms (postings budget)",
                 dict.name,
                 started.elapsed().as_millis()
             ),

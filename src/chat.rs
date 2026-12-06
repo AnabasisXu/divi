@@ -726,7 +726,7 @@ pub(crate) fn ask(
                 json!({"error": message, "partial": partial, "answer": answer})
             );
         } else {
-            let _ = writeln!(err, "prev: {message}");
+            let _ = writeln!(err, "divi: {message}");
         }
         return false;
     }
@@ -1169,6 +1169,6 @@ mod tests {
         let mut err = Vec::new();
         let ok = ask(&cfg, &[], "问题", false, &mut out, &mut err);
         assert!(!ok);
-        assert!(String::from_utf8(err).unwrap().contains("prev: "));
+        assert!(String::from_utf8(err).unwrap().contains("divi: "));
     }
 }

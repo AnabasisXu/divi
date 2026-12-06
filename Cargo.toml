@@ -1,14 +1,14 @@
 [package]
-name = "prev"
-version = "0.2.5"
+name = "divi"
+version = "0.3.0"
 edition = "2021"
 description = "Single-file MDict (.mdx/.mdd) viewer with multi-dictionary support"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/AnabasisXu/prev"
+repository = "https://github.com/AnabasisXu/divi"
 readme = "README.md"
 
 [[bin]]
-name = "prev"
+name = "divi"
 path = "src/main.rs"
 
 [dependencies]

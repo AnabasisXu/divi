@@ -1,15 +1,17 @@
-# prev 配置：词典与 AI provider 写在同一个文件里。
-# 默认位置 ~/.config/prev/prev.yml（Windows: %APPDATA%\prev\prev.yml）。
+# divi 配置：词典与 AI provider 写在同一个文件里。
+# 默认位置 ~/.config/divi/divi.yml（Windows: %APPDATA%\divi\divi.yml）。
 
 # 去哪找词典：目录会递归加载所有子目录里的 .mdx。
-# 省略时默认 /usr/share/prev/dicts。
+# 省略时默认 /usr/share/divi/dicts。
 dicts:
-  - /usr/share/prev/dicts
+  - /usr/share/divi/dicts
 
 # 当前加载哪一组（对应下面 groups: 的键）。
 group: 成语
 
 # 词典组：名字 -> 文件或目录列表。相对路径按本文件所在目录解析。
+# 只写文件名或中间一段路径时，会在每个 dicts: 根目录下递归查找。
+# Windows 反斜杠与正斜杠都能用，开头的 ~ 展开为主目录。
 groups:
   成语:
     - 成语词典.mdx
@@ -22,10 +24,10 @@ groups:
     - 俚语词典.mdx
     - machine-translate.mdx
 
-# AI provider。url 与 model 缺一即视为未配置，prev 不联网。
+# AI provider。url 与 model 缺一即视为未配置，divi 不联网。
 # key 用 ${NAME} 引用，值放在环境变量或 ~/.secrets/env，不写进本文件。
 ai:
-  url: https://wududu.edu.kg/v1/chat/completions
-  model: deepseek-v4-1-flash-1017
-  key: ${DUDU_API_KEY}
+  url: https://api.example.com/v1/chat/completions
+  model: deepseek-chat
+  key: ${MOXUNA_API_KEY}
   # reasoning: none   # 默认不发送。实测本机网关开了会烧掉回答预算，见 README

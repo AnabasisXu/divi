@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Smoke-test the multi-dictionary HTTP/WS contract.
 
-usage: smoke.py <prev binary> <sample.mdx>
+usage: smoke.py <divi binary> <sample.mdx>
 
 Copies the sample dictionary into two files plus one truncated file, starts
-prev on a free port, and exercises the endpoints and WebSocket methods.
+divi on a free port, and exercises the endpoints and WebSocket methods.
 
 Exits 0 on success, 1 with a message on the first failed expectation.
 """
@@ -48,7 +48,7 @@ def ws_open(port):
     s = socket.create_connection(("127.0.0.1", port), timeout=5)
     s.sendall(
         (
-            f"GET /mdx-preview/api/v1/ws/ HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            f"GET /divi/api/v1/ws/ HTTP/1.1\r\nHost: 127.0.0.1\r\n"
             f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         ).encode()
@@ -66,7 +66,7 @@ def ws_handshake(port, origin=None):
     extra = f"Origin: {origin}\r\n" if origin else ""
     s.sendall(
         (
-            f"GET /mdx-preview/api/v1/ws/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"GET /divi/api/v1/ws/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
             f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{extra}\r\n"
         ).encode()
@@ -131,7 +131,7 @@ def main():
         sys.exit(__doc__.strip())
     binary, sample = sys.argv[1], sys.argv[2]
     port = free_port()
-    work = tempfile.mkdtemp(prefix="prev-smoke-")
+    work = tempfile.mkdtemp(prefix="divi-smoke-")
     try:
         os.makedirs(os.path.join(work, "one"))
         os.makedirs(os.path.join(work, "two"))
@@ -151,7 +151,7 @@ def main():
             stderr=subprocess.STDOUT,
             text=True,
         )
-        base = f"http://127.0.0.1:{port}/mdx-preview"
+        base = f"http://127.0.0.1:{port}/divi"
         deadline = time.time() + 10
         while True:
             try:
@@ -170,7 +170,7 @@ def main():
 
         for i in range(len(dicts)):
             html = get(f"{base}/api/d/{i}/item/1").decode()
-            want = f'<base href="/mdx-preview/api/d/{i}/res/" />'
+            want = f'<base href="/divi/api/d/{i}/res/" />'
             assert want in html, html[:300]
             hits = json.loads(get(f"{base}/api/d/{i}/lookup/al"))
             assert hits["items"], hits

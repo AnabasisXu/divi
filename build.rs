@@ -9,7 +9,7 @@ fn main() {
     let rem = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
     println!(
-        "cargo:rustc-env=PREV_BUILD_TIME={y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        "cargo:rustc-env=DIVI_BUILD_TIME={y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
         rem / 3600,
         rem % 3600 / 60
     );

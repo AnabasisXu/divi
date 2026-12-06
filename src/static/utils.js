@@ -1,6 +1,6 @@
 'use strict';
 
-var PREVIEW_DEBUG = false;
+var DIVI_DEBUG = false;
 
 var els = {};
 var conn = null;
@@ -10,7 +10,7 @@ var rpc_list = null;
 // Mount prefix, injected by the shell page. Every request URL is built from it,
 // so the client never hardcodes where the app is mounted.
 function mount(path) {
-    var b = (typeof window !== 'undefined' && window.PREVIEW_MOUNT) || '';
+    var b = (typeof window !== 'undefined' && window.DIVI_MOUNT) || '';
     return b + path;
 }
 
@@ -70,7 +70,7 @@ var MIN_WIDTH = 180;
 var MAX_WIDTH = 520;
 
 function log() {
-    if (PREVIEW_DEBUG && typeof (console) !== 'undefined') {
+    if (DIVI_DEBUG && typeof (console) !== 'undefined') {
         [].unshift.call(arguments, '[preview]:');
         console.log.apply(console, arguments);
     }
@@ -680,7 +680,7 @@ function set_order(desc) {
 var AI_HISTORY = 8;
 
 // Client-owned chat log: many sessions plus the last inputs, one key.
-var AILOG_KEY = 'prev.chat.log.v1';
+var AILOG_KEY = 'divi.chat.log.v1';
 var AI_SESSIONS_MAX = 30;
 var AI_MESSAGES_MAX = 40;
 var AI_INPUTS_MAX = 100;
@@ -844,7 +844,7 @@ function ai_append_citation(payload) {
 }
 
 function ai_http_message(status) {
-    if (status === 503) return 'AI 未配置：需设置 PREV_AI_URL 与 PREV_AI_MODEL';
+    if (status === 503) return 'AI 未配置：需设置 DIVI_AI_URL 与 DIVI_AI_MODEL';
     if (status === 400) return '请求内容不合法';
     if (status === 502) return 'provider 连不上，稍后重试';
     if (status === 429) return '并发已满，稍后再试';

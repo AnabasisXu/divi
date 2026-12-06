@@ -18,6 +18,6 @@ pub(crate) struct AppState {
     /// rather than queued.
     pub(crate) ai_slots: Arc<Semaphore>,
     /// Loaded once from --ai-config or the default file, then overridden by
-    /// PREV_AI_* environment variables.
+    /// DIVI_AI_* environment variables.
     pub(crate) ai_config: Option<AiConfig>,
 }

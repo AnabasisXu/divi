@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Latency harness for prev's AI chat (`POST /api/ai/chat`).
+"""Latency harness for divi's AI chat (`POST /api/ai/chat`).
 
 Budgets come from docs/plans/2026-11-28-ai-chat-tools.md §8:
 
@@ -15,19 +15,19 @@ Modes:
             and the server's own overhead (delta arrival - provider write)
   one-tool  stub provider answers round 1 with one tool call and round 2 with
             a streamed answer; measures the same for the two-call loop
-  provider  real provider through prev; reports first answer delta, total,
+  provider  real provider through divi; reports first answer delta, total,
             rounds and tool calls from the done event
-  selftest  stub + fake prev; checks the harness itself, needs no prev
+  selftest  stub + fake divi; checks the harness itself, needs no divi
 
 Only the Python standard library is required. Raw runs go to
 /data/artifacts/ai-bench/<mode>-<stamp>.json by default.
 
 Examples:
   ai_latency.py --selftest
-  ai_latency.py no-tool --binary target/release/prev --dict ~/divi-corpus/fixtures/basic/basic.mdx
-  ai_latency.py one-tool --binary target/release/prev --dict ~/divi-corpus/fixtures/basic/basic.mdx
+  ai_latency.py no-tool --binary target/release/divi --dict ~/divi-corpus/fixtures/basic/basic.mdx
+  ai_latency.py one-tool --binary target/release/divi --dict ~/divi-corpus/fixtures/basic/basic.mdx
   ai_latency.py provider --url https://api.example/v1/chat/completions --model qwen2.5:7b \
-      --binary target/release/prev --dict ~/divi-corpus/fixtures/basic/basic.mdx
+      --binary target/release/divi --dict ~/divi-corpus/fixtures/basic/basic.mdx
 """
 
 import argparse
@@ -45,7 +45,7 @@ import urllib.parse
 from pathlib import Path
 
 ARTIFACTS = Path("/data/artifacts/ai-bench")
-DEFAULT_BASE = "/mdx-preview"
+DEFAULT_BASE = "/divi"
 QUESTIONS = [
     "在被子里放屁，还把被子盖住，用英语怎么说",
     "用面包把盘子里的汤汁擦干净怎么说",
@@ -433,15 +433,15 @@ def run_series(base, questions, stub, runs, warmup):
 
 def spawn_prev(args, env_extra=None):
     if not args.binary:
-        raise SystemExit("this mode needs --prev-url, or --binary with --dict")
+        raise SystemExit("this mode needs --divi-url, or --binary with --dict")
     if not args.dict:
-        raise SystemExit("--binary needs at least one --dict (prev <path>... --port N)")
+        raise SystemExit("--binary needs at least one --dict (divi <path>... --port N)")
     port = args.port or free_port()
     cmd = [str(Path(args.binary).expanduser())] + [str(Path(d).expanduser()) for d in args.dict]
     cmd += ["--port", str(port), "--base", DEFAULT_BASE]
     env = os.environ.copy()
-    env.pop("PREVIEW_BASE", None)
-    for key in ("PREV_AI_URL", "PREV_AI_MODEL", "PREV_AI_KEY", "PREV_AI_REASONING"):
+    env.pop("DIVI_BASE", None)
+    for key in ("DIVI_AI_URL", "DIVI_AI_MODEL", "DIVI_AI_KEY", "DIVI_AI_REASONING"):
         env.pop(key, None)
     if env_extra:
         env.update(env_extra)
@@ -449,13 +449,13 @@ def spawn_prev(args, env_extra=None):
     if not wait_port("127.0.0.1", port, 15):
         proc.kill()
         out, err = proc.communicate(timeout=5)
-        raise SystemExit(f"prev did not listen on {port}\nstdout={out}\nstderr={err}")
+        raise SystemExit(f"divi did not listen on {port}\nstdout={out}\nstderr={err}")
     return f"http://127.0.0.1:{port}{DEFAULT_BASE}", proc
 
 
 def prev_base(args, env_extra=None):
-    if args.prev_url:
-        return args.prev_url.rstrip("/"), None
+    if args.divi_url:
+        return args.divi_url.rstrip("/"), None
     return spawn_prev(args, env_extra)
 
 
@@ -533,15 +533,15 @@ def first_budget(args, default):
 
 
 def mode_no_tool(args):
-    if args.prev_url:
+    if args.divi_url:
         raise SystemExit(
-            "no-tool mode starts a private stub and must spawn prev so it can point prev at it; "
-            "pass --binary and --dict instead of --prev-url"
+            "no-tool mode starts a private stub and must spawn divi so it can point divi at it; "
+            "pass --binary and --dict instead of --divi-url"
         )
     stub = StubProvider(first_delay=args.first_delay_ms / 1000, gap=args.gap_ms / 1000)
     proc = None
     try:
-        base, proc = prev_base(args, {"PREV_AI_URL": stub.url, "PREV_AI_MODEL": "stub"})
+        base, proc = prev_base(args, {"DIVI_AI_URL": stub.url, "DIVI_AI_MODEL": "stub"})
         questions = args.questions or QUESTIONS
         samples = run_series(base, questions, stub, args.runs, args.warmup)
     finally:
@@ -566,10 +566,10 @@ def mode_no_tool(args):
 
 
 def mode_one_tool(args):
-    if args.prev_url:
+    if args.divi_url:
         raise SystemExit(
-            "one-tool mode starts a private stub and must spawn prev so it can point prev at it; "
-            "pass --binary and --dict instead of --prev-url"
+            "one-tool mode starts a private stub and must spawn divi so it can point divi at it; "
+            "pass --binary and --dict instead of --divi-url"
         )
     if args.tool == "lookup_word":
         calls = [{"name": "lookup_word", "args": {"word": args.tool_word}}]
@@ -582,7 +582,7 @@ def mode_one_tool(args):
     )
     proc = None
     try:
-        base, proc = prev_base(args, {"PREV_AI_URL": stub.url, "PREV_AI_MODEL": "stub"})
+        base, proc = prev_base(args, {"DIVI_AI_URL": stub.url, "DIVI_AI_MODEL": "stub"})
         questions = args.questions or QUESTIONS
         samples = run_series(base, questions, stub, args.runs, args.warmup)
     finally:
@@ -612,9 +612,9 @@ def mode_provider(args):
     if not args.url:
         raise SystemExit("provider mode needs --url")
     key = os.environ.get(args.key_env) if args.key_env else None
-    env_extra = {"PREV_AI_URL": args.url, "PREV_AI_MODEL": args.model or "unknown"}
+    env_extra = {"DIVI_AI_URL": args.url, "DIVI_AI_MODEL": args.model or "unknown"}
     if key:
-        env_extra["PREV_AI_KEY"] = key
+        env_extra["DIVI_AI_KEY"] = key
     proc = None
     try:
         base, proc = prev_base(args, env_extra)
@@ -677,7 +677,7 @@ def fake_tool_result(call):
 
 
 class FakePrev:
-    """Minimal stand-in for prev's /api/ai/chat SSE endpoint.
+    """Minimal stand-in for divi's /api/ai/chat SSE endpoint.
 
     It follows the same two-round shape as the server: a non-streaming tool
     round, local tool execution, then one streamed final answer.
@@ -855,7 +855,7 @@ def mode_selftest(args):
             failures.append(msg)
             print(f"  FAIL: {msg}")
 
-    print("selftest: stub provider -> fake prev -> harness client (no-tool fast path)")
+    print("selftest: stub provider -> fake divi -> harness client (no-tool fast path)")
     stub = StubProvider(first_delay=0.03, gap=0.02)
     fake = FakePrev(stub)
     try:
@@ -966,14 +966,14 @@ def mode_selftest(args):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="prev AI chat latency harness")
-    ap.add_argument("--selftest", action="store_true", help="check the stub and parser, no prev needed")
+    ap = argparse.ArgumentParser(description="divi AI chat latency harness")
+    ap.add_argument("--selftest", action="store_true", help="check the stub and parser, no divi needed")
     sub = ap.add_subparsers(dest="mode")
     common = dict(
-        binary=dict(default="", help="prev binary; used when --prev-url is absent"),
-        prev_url=dict(default="", help="base URL of a running prev with a provider configured"),
-        dict=dict(default=None, action="append", help="dictionary path for a spawned prev (repeatable)"),
-        port=dict(type=int, default=0, help="port for a spawned prev"),
+        binary=dict(default="", help="divi binary; used when --divi-url is absent"),
+        divi_url=dict(default="", help="base URL of a running divi with a provider configured"),
+        dict=dict(default=None, action="append", help="dictionary path for a spawned divi (repeatable)"),
+        port=dict(type=int, default=0, help="port for a spawned divi"),
         runs=dict(type=int, default=30),
         json=dict(default=""),
         max_overhead_ms=dict(type=float, default=50),
@@ -997,7 +997,7 @@ def main(argv=None):
     add("no-tool")
     add("one-tool", tool=dict(default="list_dictionaries", choices=["list_dictionaries", "lookup_word"]),
         tool_word=dict(default="a"))
-    add("provider", url=dict(default=""), model=dict(default=""), key_env=dict(default="PREV_AI_KEY"))
+    add("provider", url=dict(default=""), model=dict(default=""), key_env=dict(default="DIVI_AI_KEY"))
     sub.add_parser("selftest")
 
     args = ap.parse_args(argv)

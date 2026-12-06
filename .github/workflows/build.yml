@@ -21,26 +21,26 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Test
         run: cargo test --locked --release
-      - name: Build prev
+      - name: Build divi
         run: cargo build --locked --release
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: prev-linux-x86_64
-          path: target/release/prev
+          name: divi-linux-x86_64
+          path: target/release/divi
       - name: Install musl target
         run: rustup target add x86_64-unknown-linux-musl
       - name: Install musl tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Build prev (static musl)
+      - name: Build divi (static musl)
         env:
           CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --locked --release --target x86_64-unknown-linux-musl
       - name: Upload static binary
         uses: actions/upload-artifact@v4
         with:
-          name: prev-linux-musl-x86_64
-          path: target/x86_64-unknown-linux-musl/release/prev
+          name: divi-linux-musl-x86_64
+          path: target/x86_64-unknown-linux-musl/release/divi
 
   build-windows:
     runs-on: ubuntu-latest
@@ -59,13 +59,13 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/zig" version
           cargo install cargo-zigbuild --locked
-      - name: Build prev.exe
+      - name: Build divi.exe
         run: cargo zigbuild --locked --release --target x86_64-pc-windows-gnu
       - name: Upload Windows binary
         uses: actions/upload-artifact@v4
         with:
-          name: prev-windows-x86_64
-          path: target/x86_64-pc-windows-gnu/release/prev.exe
+          name: divi-windows-x86_64
+          path: target/x86_64-pc-windows-gnu/release/divi.exe
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -82,9 +82,9 @@ jobs:
           set -e
           ver="${GITHUB_REF_NAME#v}"
           mkdir -p out
-          cp dist/prev-linux-x86_64/prev "out/prev-${ver}-linux-x86_64"
-          cp dist/prev-linux-musl-x86_64/prev "out/prev-${ver}-linux-x86_64-musl"
-          cp dist/prev-windows-x86_64/prev.exe "out/prev-${ver}-windows-x86_64.exe"
+          cp dist/divi-linux-x86_64/divi "out/divi-${ver}-linux-x86_64"
+          cp dist/divi-linux-musl-x86_64/divi "out/divi-${ver}-linux-x86_64-musl"
+          cp dist/divi-windows-x86_64/divi.exe "out/divi-${ver}-windows-x86_64.exe"
           (cd out && sha256sum * > SHA256SUMS)
           ls -l out
       - name: Publish
@@ -96,5 +96,5 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$tag" out/* --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$tag" out/* --title "prev $tag" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag
+            gh release create "$tag" out/* --title "divi $tag" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag
           fi

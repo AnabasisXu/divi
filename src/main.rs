@@ -1,6 +1,6 @@
-//! prev — single-file MDict (.mdx) viewer.
+//! divi — single-file MDict (.mdx) viewer.
 //!
-//! `prev dictionary.mdx` serves the dictionary's headwords and entries over
+//! `divi dictionary.mdx` serves the dictionary's headwords and entries over
 //! HTTP so they can be read in a browser (or behind a reverse proxy).
 //!
 //! Everything is in this one binary: the MDX v2 reader, the embedded web UI,
@@ -41,7 +41,7 @@ const ITEM_HTML: &str = include_str!("static/item.html");
 const SITE_CSS: &str = include_str!("static/site.css");
 const UTILS_JS: &str = include_str!("static/utils.js");
 
-// Public mount prefix, e.g. "/mdx-preview"; empty means site root.
+// Public mount prefix, e.g. "/divi"; empty means site root.
 static BASE: OnceLock<String> = OnceLock::new();
 fn base() -> &'static str {
     BASE.get().map(String::as_str).unwrap_or("")
@@ -55,7 +55,7 @@ fn dict_base(base: &str, id: usize, kind: &str) -> String {
     format!("{base}{DICT_SEGMENT}{id}/{kind}/")
 }
 
-/// Accept both `/mdx-preview` and `mdx-preview/`; `/` and `""` mean site root.
+/// Accept both `/divi` and `divi/`; `/` and `""` mean site root.
 fn normalize_base(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
@@ -105,7 +105,7 @@ fn rand_index(n: usize) -> usize {
 }
 
 /// The shell page is base-agnostic: links are relative and the mount prefix is
-/// injected once as `PREVIEW_MOUNT`, so no string rewriting of the assets.
+/// injected once as `DIVI_MOUNT`, so no string rewriting of the assets.
 fn render_shell() -> String {
     INDEX_HTML.replace("{{MOUNT}}", base())
 }
@@ -416,7 +416,7 @@ async fn export(
         Ok(Ok((html, hits, _))) => {
             let filename = export_filename(&name, &q, hits);
             let disposition = format!(
-                "attachment; filename=\"prev-export.html\"; filename*=UTF-8''{}",
+                "attachment; filename=\"divi-export.html\"; filename*=UTF-8''{}",
                 percent_encoding::utf8_percent_encode(
                     &filename,
                     percent_encoding::NON_ALPHANUMERIC
@@ -975,29 +975,30 @@ fn help(explicit: Option<&Path>) -> ! {
     });
     let (config_path, origin) = if let Some(path) = explicit {
         (path.to_path_buf(), "from --ai-config")
-    } else if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
-        (PathBuf::from(path), "from $PREV_AI_CONFIG")
+    } else if let Some(path) = std::env::var_os("DIVI_AI_CONFIG") {
+        (PathBuf::from(path), "from $DIVI_AI_CONFIG")
     } else {
         (
-            default_ai_config().unwrap_or_else(|| user_config_dir().join("prev").join("prev.yml")),
+            default_ai_config().unwrap_or_else(|| user_config_dir().join("divi").join("divi.yml")),
             "default",
         )
     };
     let state = if config_path.is_file() { "found" } else { "missing" };
     println!(
-        "prev — single-file MDict (.mdx) viewer\n\
+        "divi — single-file MDict (.mdx) viewer\n\
          \n\
-         usage: prev [WORD] [-g GROUP]... [-d QUESTION] [--gloss TERMS] [OPTIONS]\n\
+         usage: divi [WORD] [-g GROUP]... [-d QUESTION] [--gloss TERMS] [OPTIONS]\n\
          \n\
-         \x20 prev                       serve the dictionaries from PREV_GROUP\n\
-         \x20 prev WORD                  look the word up and print the entry\n\
-         \x20 prev -d QUESTION           ask the dictionaries in plain language\n\
-         \x20 prev -s A,B --gloss C   rank headwords by meaning\n\
-         \x20 prev service [OPTIONS]  serve the dictionaries; no word lookup\n\
-         \x20 prev dir/ file.mdx        serve these instead of PREV_GROUP\n\
+         \x20 divi                       serve the dictionaries from DIVI_GROUP\n\
+         \x20 divi WORD                  look the word up and print the entry\n\
+         \x20 divi WORD PATH...          look the word up in these dictionaries\n\
+         \x20 divi -d QUESTION           ask the dictionaries in plain language\n\
+         \x20 divi -s A,B --gloss C   rank headwords by meaning\n\
+         \x20 divi service [OPTIONS]  serve the dictionaries; no word lookup\n\
+         \x20 divi dir/ file.mdx        serve these instead of DIVI_GROUP\n\
          \n\
          \x20 -g, --group NAME   load this group: a groups: entry in the config,\n\
-         \x20                    a group file, a NAME.txt under $PREVIEW_GROUP_DIR,\n\
+         \x20                    a group file, a NAME.txt under $DIVI_GROUP_DIR,\n\
          \x20                    or a dictionary name\n\
          \x20 -d, --define TEXT  question for the AI loop; answer on stdout,\n\
          \x20                    tool rows and citations on stderr\n\
@@ -1010,29 +1011,31 @@ fn help(explicit: Option<&Path>) -> ! {
          \x20 --no-color         plain text; also honours $NO_COLOR\n\
          \x20 --ai-config FILE   read this YAML config instead\n\
          \x20 --port N           listen port on 127.0.0.1 (default 3030)\n\
-         \x20 --base PATH        public mount prefix (default /mdx-preview)\n\
-         \x20                    $PREVIEW_BASE supplies the default\n\
+         \x20 --base PATH        public mount prefix (default /divi)\n\
+         \x20                    $DIVI_BASE supplies the default\n\
          \x20 -h, --help         show this help\n\
          \x20 -V, --version      print the version\n\
          \n\
          \x20 config file: {} ({state}, {origin})\n\
-         \x20 --ai-config FILE or $PREV_AI_CONFIG overrides this path.\n\
+         \x20 --ai-config FILE or $DIVI_AI_CONFIG overrides this path.\n\
          \x20 dicts: is the search path (directories load every .mdx below\n\
-         \x20 them) and group: names the groups: entry to load. In ai:, write\n\
+         \x20 them) and group: names the groups: entry to load. A group entry\n\
+         \x20 may be a bare file name or a relative path; it is searched below\n\
+         \x20 every dicts: root. Windows \\ and / both work. In ai:, write\n\
          \x20 key: ${{NAME}}; ${{NAME}} comes from the environment, then from\n\
-         \x20 $PREV_SECRETS, ~/.secrets/env or ~/.config/prev/secrets.env",
+         \x20 $DIVI_SECRETS, ~/.secrets/env or ~/.config/divi/secrets.env",
         config_path.display()
     );
     std::process::exit(0);
 }
 
 fn version() -> ! {
-    println!("prev {} (built {})", env!("CARGO_PKG_VERSION"), env!("PREV_BUILD_TIME"));
+    println!("divi {} (built {})", env!("CARGO_PKG_VERSION"), env!("DIVI_BUILD_TIME"));
     std::process::exit(0);
 }
 
 fn usage() -> ! {
-    eprintln!("prev: invalid arguments; try --help");
+    eprintln!("divi: invalid arguments; try --help");
     std::process::exit(2);
 }
 
@@ -1049,13 +1052,13 @@ fn terms(raw: &str) -> Vec<String> {
 
 /// `--gloss`: print the ranked answer and exit. The plan and the ranking are
 /// the only inputs, so the same command always shows the same answer.
-/// `prev WORD`: show the entry for a headword, straight from the dictionaries.
+/// `divi WORD`: show the entry for a headword, straight from the dictionaries.
 /// No provider, no index. Exact headwords first, then prefix matches, and the
 /// output is the same shape as `--gloss` hits minus the plan lines.
 fn run_lookup(dicts: &[Arc<Dict>], word: &str, as_json: bool, color: bool) -> i32 {
     let needle = word.trim();
     if needle.is_empty() {
-        eprintln!("prev: empty word");
+        eprintln!("divi: empty word");
         return 2;
     }
     let mut hits: Vec<(usize, u32, String)> = Vec::new();
@@ -1116,7 +1119,7 @@ fn run_lookup(dicts: &[Arc<Dict>], word: &str, as_json: bool, color: bool) -> i3
         return 0;
     }
     if bodies.is_empty() {
-        println!("prev: no entry matches {needle:?}");
+        println!("divi: no entry matches {needle:?}");
         return 1;
     }
     for (i, (dict, _, head, html, table)) in bodies.iter().enumerate() {
@@ -1257,17 +1260,17 @@ fn run_reverse(
         return;
     }
     if let Some(origin) = origin {
-        println!("prev: plan {origin}");
+        println!("divi: plan {origin}");
     }
     if !answer.indexed {
-        println!("prev: a dictionary has no gloss index and was skipped");
+        println!("divi: a dictionary has no gloss index and was skipped");
     }
     if answer.hits.is_empty() {
-        println!("prev: no entry matched all {} groups", plan.groups.len());
+        println!("divi: no entry matched all {} groups", plan.groups.len());
         return;
     }
     println!(
-        "prev: {} hit(s) after reading {} bodies, {} groups, {} ms{}",
+        "divi: {} hit(s) after reading {} bodies, {} groups, {} ms{}",
         answer.hits.len(),
         answer.verified,
         plan.groups.len(),
@@ -1293,11 +1296,11 @@ fn run_reverse(
 
 /// Directory searched by `-g NAME`; `--group ./file.txt` bypasses it.
 fn group_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("PREVIEW_GROUP_DIR") {
+    if let Some(dir) = std::env::var_os("DIVI_GROUP_DIR") {
         return PathBuf::from(dir);
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        return PathBuf::from(appdata).join("prev").join("groups");
+        return PathBuf::from(appdata).join("divi").join("groups");
     }
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -1310,13 +1313,13 @@ fn group_dir() -> PathBuf {
             )
             .join(".config")
         });
-    base.join("prev").join("groups")
+    base.join("divi").join("groups")
 }
 
 /// One group: a name defined in the config file, an existing file, `NAME.txt`
 /// under `group_dir()`, or a single dictionary name resolved under the
 /// configured dictionary directories. Config groups come first, so
-/// `PREV_GROUP=成语` selects the list, not a file with that name.
+/// `DIVI_GROUP=成语` selects the list, not a file with that name.
 fn load_group(
     spec: &str,
     dict_dirs: &[PathBuf],
@@ -1348,19 +1351,21 @@ fn load_group(
     Ok(parse_group(&text, base))
 }
 
-/// One path per line, `#` starts a comment, blanks are skipped, and a relative
-/// path is resolved against the group file so a group can sit next to its
-/// dictionaries.
+/// One path per line, `#` starts a comment, blanks are skipped. A relative
+/// path that exists next to the group file resolves against the group file;
+/// otherwise it stays raw for the `dicts:` search path.
 fn parse_group(text: &str, base: &Path) -> Vec<String> {
     text.lines()
         .map(|line| line.split('#').next().unwrap_or("").trim())
         .filter(|line| !line.is_empty())
         .map(|line| {
-            let path = PathBuf::from(line);
-            if path.is_absolute() {
-                line.to_string()
+            let line = crate::config::path_text(line);
+            let path = PathBuf::from(&line);
+            let joined = base.join(&path);
+            if !path.is_absolute() && joined.exists() {
+                joined.to_string_lossy().into_owned()
             } else {
-                base.join(path).to_string_lossy().into_owned()
+                line
             }
         })
         .collect()
@@ -1430,6 +1435,7 @@ fn resolve_inputs(inputs: Vec<String>, dirs: &[PathBuf]) -> Vec<String> {
     inputs
         .into_iter()
         .map(|input| {
+            let input = crate::config::path_text(&input);
             if Path::new(&input).exists() {
                 return input;
             }
@@ -1440,18 +1446,55 @@ fn resolve_inputs(inputs: Vec<String>, dirs: &[PathBuf]) -> Vec<String> {
                     }
                 }
             }
+            // Shorthand: a file name, or a relative sub-path, somewhere below
+            // one of the `dicts:` roots. Searching only after the direct
+            // candidates keeps explicit paths instant.
+            for dir in dirs {
+                if let Some(hit) = find_under(dir, &input) {
+                    return hit.to_string_lossy().into_owned();
+                }
+            }
             input
         })
         .collect()
+}
+
+/// The first `.mdx` below `root` whose path ends with the requested text, or
+/// whose file name matches it. Sorted traversal keeps the pick deterministic.
+fn find_under(root: &Path, needle: &str) -> Option<PathBuf> {
+    let needle = needle.trim_end_matches('/');
+    if needle.is_empty() {
+        return None;
+    }
+    let with_ext = (!needle.ends_with(".mdx")).then(|| format!("{needle}.mdx"));
+    let mut found = Vec::new();
+    walk_dir(root, &mut found);
+    found.sort();
+    let needle_lower = needle.to_lowercase();
+    let ext_lower = with_ext.as_deref().map(str::to_lowercase);
+    found.into_iter().find(|path| {
+        let whole = path.to_string_lossy().to_lowercase();
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        name == needle_lower
+            || ext_lower.as_deref() == Some(name.as_str())
+            || whole.ends_with(&format!("/{needle_lower}"))
+            || ext_lower
+                .as_deref()
+                .is_some_and(|ext| whole.ends_with(&format!("/{ext}")))
+    })
 }
 
 /// Expand files and directories into one deterministic, deduplicated list.
 fn discover(inputs: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for raw in inputs {
-        let path = PathBuf::from(raw);
+        let raw = crate::config::path_text(raw);
+        let path = PathBuf::from(&raw);
         if !path.exists() {
-            eprintln!("prev: no such file or directory: {raw}");
+            eprintln!("divi: no such file or directory: {raw}");
             std::process::exit(1);
         }
         if path.is_dir() {
@@ -1459,7 +1502,7 @@ fn discover(inputs: &[String]) -> Vec<PathBuf> {
         } else if is_mdx(&path) {
             out.push(path);
         } else {
-            eprintln!("prev: not an .mdx file: {raw}");
+            eprintln!("divi: not an .mdx file: {raw}");
             std::process::exit(1);
         }
     }
@@ -1481,7 +1524,7 @@ fn spawn_watcher(dirs: Vec<(PathBuf, Vec<usize>)>, tx: broadcast::Sender<String>
         }) {
             Ok(w) => w,
             Err(e) => {
-                eprintln!("prev: file watch disabled: {e}");
+                eprintln!("divi: file watch disabled: {e}");
                 return;
             }
         };
@@ -1489,7 +1532,7 @@ fn spawn_watcher(dirs: Vec<(PathBuf, Vec<usize>)>, tx: broadcast::Sender<String>
         for (dir, _) in &dirs {
             if seen.insert(dir.clone()) {
                 if let Err(e) = watcher.watch(dir, RecursiveMode::Recursive) {
-                    eprintln!("prev: cannot watch {}: {e}", dir.display());
+                    eprintln!("divi: cannot watch {}: {e}", dir.display());
                 }
             }
         }
@@ -1528,15 +1571,15 @@ fn user_config_dir() -> PathBuf {
         })
 }
 
-/// The one config file. The explicit flag and `PREV_AI_CONFIG` still win; the
-/// default is `prev.yml` in the user config directory. Nothing else is
+/// The one config file. The explicit flag and `DIVI_AI_CONFIG` still win; the
+/// default is `divi.yml` in the user config directory. Nothing else is
 /// consulted: no working-directory file, no `/etc` copy, no legacy `ai.env`.
 /// One path decides the endpoint that receives the key.
 fn default_ai_config() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
+    if let Some(path) = std::env::var_os("DIVI_AI_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    let yaml = user_config_dir().join("prev").join("prev.yml");
+    let yaml = user_config_dir().join("divi").join("divi.yml");
     yaml.is_file().then_some(yaml)
 }
 
@@ -1545,7 +1588,7 @@ async fn main() -> std::io::Result<()> {
     let mut inputs: Vec<String> = Vec::new();
     let mut groups: Vec<String> = Vec::new();
     let mut port: u16 = 3030;
-    let mut base = std::env::var("PREVIEW_BASE").unwrap_or_else(|_| "/mdx-preview".into());
+    let mut base = std::env::var("DIVI_BASE").unwrap_or_else(|_| "/divi".into());
     let mut ai_config_path: Option<PathBuf> = None;
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     // `service` is the explicit way to say "serve, never look a word up".
@@ -1607,12 +1650,15 @@ async fn main() -> std::io::Result<()> {
     ) {
         Ok(mode) => mode,
         Err(message) => {
-            eprintln!("prev: {message}");
+            eprintln!("divi: {message}");
             std::process::exit(2);
         }
     };
-    if matches!(&mode, cli::Mode::Lookup(_)) {
-        inputs.clear();
+    // A lookup keeps only the dictionary paths given on the command line; the
+    // word itself is not a dictionary. Groups from the config still apply.
+    let lookup_mode = matches!(&mode, cli::Mode::Lookup { .. });
+    if let cli::Mode::Lookup { paths, .. } = &mode {
+        inputs = paths.clone();
     }
     // Colour only reaches a terminal; a pipe keeps the plain shape that
     // scripts and `--json` read. `--color` / `--no-color` override.
@@ -1622,15 +1668,15 @@ async fn main() -> std::io::Result<()> {
             .unwrap_or(true);
         std::env::var_os("NO_COLOR").is_none() && term_ok && std::io::stdout().is_terminal()
     });
-    // The config file supplies the dictionary search path, so `prev` and
-    // `prev -d ...` work from any directory once it is set. Its groups
+    // The config file supplies the dictionary search path, so `divi` and
+    // `divi -d ...` work from any directory once it is set. Its groups
     // let the user pick a subset instead of the whole directory.
     let default_config = default_ai_config();
     let config_path = ai_config_path.clone().or_else(|| default_config.clone());
     let base_config = match config::Config::read(default_config.as_deref()) {
         Ok(config) => config,
         Err(e) => {
-            eprintln!("prev: {e}");
+            eprintln!("divi: {e}");
             std::process::exit(2);
         }
     };
@@ -1641,7 +1687,7 @@ async fn main() -> std::io::Result<()> {
         Some(path) => match config::Config::read(Some(path)) {
             Ok(over) => base_config.merge(over),
             Err(e) => {
-                eprintln!("prev: {e}");
+                eprintln!("divi: {e}");
                 std::process::exit(2);
             }
         },
@@ -1663,12 +1709,12 @@ async fn main() -> std::io::Result<()> {
         match load_group(spec, &dict_dirs, &config.groups) {
             Ok(paths) => inputs.extend(paths),
             Err(e) => {
-                eprintln!("prev: {e}");
+                eprintln!("divi: {e}");
                 std::process::exit(2);
             }
         }
     }
-    if inputs.is_empty() && !matches!(&mode, cli::Mode::Lookup(_)) {
+    if inputs.is_empty() && !lookup_mode {
         if dict_dirs.is_empty() {
             usage();
         }
@@ -1681,7 +1727,7 @@ async fn main() -> std::io::Result<()> {
     let base = normalize_base(&base);
     let files = discover(&inputs);
     if files.is_empty() {
-        eprintln!("prev: no .mdx files found");
+        eprintln!("divi: no .mdx files found");
         std::process::exit(1);
     }
 
@@ -1692,15 +1738,15 @@ async fn main() -> std::io::Result<()> {
                 let id = dicts.len();
                 dicts.push(Arc::new(Dict::new(id, path, mdx)));
             }
-            Err(e) => eprintln!("prev: skipping {}: {e}", path.display()),
+            Err(e) => eprintln!("divi: skipping {}: {e}", path.display()),
         }
     }
     if dicts.is_empty() {
-        eprintln!("prev: no readable dictionaries");
+        eprintln!("divi: no readable dictionaries");
         std::process::exit(1);
     }
     if dicts.iter().all(|d| d.mdx.count() == 0) {
-        eprintln!("prev: no entries in {}", inputs.join(", "));
+        eprintln!("divi: no entries in {}", inputs.join(", "));
         std::process::exit(1);
     }
     let _ = BASE.set(base.clone());
@@ -1710,13 +1756,13 @@ async fn main() -> std::io::Result<()> {
     let cli_mode = !matches!(&mode, cli::Mode::Serve);
     let banner = if dicts.len() == 1 {
         format!(
-            "prev: {} headwords from {}",
+            "divi: {} headwords from {}",
             dicts[0].mdx.count(),
             dicts[0].path.display()
         )
     } else {
         let total: usize = dicts.iter().map(|d| d.mdx.count()).sum();
-        format!("prev: {} dictionaries, {total} entries", dicts.len())
+        format!("divi: {} dictionaries, {total} entries", dicts.len())
     };
     if !cli_mode {
         println!("{banner}");
@@ -1726,26 +1772,26 @@ async fn main() -> std::io::Result<()> {
     let ai_config = match AiConfig::from_values(&config.ai, config.key_reference.as_deref()) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("prev: {error}");
+            eprintln!("divi: {error}");
             std::process::exit(2);
         }
     };
     if !cli_mode {
         if let Some(path) = ai_path.as_deref() {
             if ai_config.is_some() {
-                println!("prev: AI config {}", path.display());
+                println!("divi: AI config {}", path.display());
             }
         }
     }
     log::set_role(if cli_mode { "cli" } else { "web" });
     if !cli_mode {
         if let Some(path) = log::path_display() {
-            println!("prev: log {path}");
+            println!("divi: log {path}");
         }
     }
     log::event("startup", json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "build": env!("PREV_BUILD_TIME"),
+        "build": env!("DIVI_BUILD_TIME"),
         "ai": ai_config.is_some(),
         "dicts": dicts
             .iter()
@@ -1758,13 +1804,13 @@ async fn main() -> std::io::Result<()> {
             .collect::<Vec<_>>(),
     }));
 
-    if let cli::Mode::Lookup(word) = &mode {
+    if let cli::Mode::Lookup { word, .. } = &mode {
         std::process::exit(run_lookup(&dicts, word, json_out, color));
     }
 
     if let cli::Mode::Ask(question) = &mode {
         let Some(cfg) = ai_config.clone() else {
-            eprintln!("prev: ai provider not configured");
+            eprintln!("divi: ai provider not configured");
             std::process::exit(1);
         };
         let ok = chat::ask(
@@ -1828,8 +1874,8 @@ async fn main() -> std::io::Result<()> {
     let server = match server {
         Ok(server) => server,
         Err(e) => {
-            eprintln!("prev: cannot listen on 127.0.0.1:{port}: {e}");
-            eprintln!("prev: another instance is probably using that port; try --port N");
+            eprintln!("divi: cannot listen on 127.0.0.1:{port}: {e}");
+            eprintln!("divi: another instance is probably using that port; try --port N");
             std::process::exit(1);
         }
     };
@@ -2038,7 +2084,7 @@ mod tests {
     /// group file.
     #[test]
     fn a_group_can_name_one_dictionary() {
-        let dir = std::env::temp_dir().join(format!("prev-group-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("divi-group-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.mdx");
@@ -2055,7 +2101,7 @@ mod tests {
 
     #[test]
     fn bare_names_resolve_under_configured_dirs() {
-        let dir = std::env::temp_dir().join(format!("prev-resolve-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("divi-resolve-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.mdx");
@@ -2080,12 +2126,36 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn shorthand_names_resolve_below_a_dict_root() {
+        let dir = std::env::temp_dir().join(format!("divi-short-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let nested = dir.join("7 成语典故").join("00 反查");
+        fs::create_dir_all(&nested).unwrap();
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tiny.mdx");
+        let target = nested.join("反查成语典.mdx");
+        fs::copy(&fixture, &target).unwrap();
+
+        // Bare file name and relative sub-path both find the nested dictionary.
+        for needle in ["反查成语典", "7 成语典故/00 反查/反查成语典.mdx"] {
+            let got = resolve_inputs(vec![needle.to_string()], std::slice::from_ref(&dir));
+            assert_eq!(got, vec![target.to_string_lossy()], "needle {needle}");
+        }
+        // Backslashes are accepted in every path form.
+        let got = resolve_inputs(
+            vec![r"7 成语典故\00 反查\反查成语典".to_string()],
+            std::slice::from_ref(&dir),
+        );
+        assert_eq!(got, vec![target.to_string_lossy()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// `dict_base` writes the route and `dict_from_referer` reads it back; a
     /// change to one without the other would silently break root-absolute
     /// resources, so the pair is pinned together.
     #[test]
     fn dict_route_round_trips() {
-        for base in ["", "/mdx-preview", "/deep/nested"] {
+        for base in ["", "/divi", "/deep/nested"] {
             let built = dict_base(base, 3, "res");
             assert_eq!(built, format!("{base}/api/d/3/res/"));
             let referer = format!("{base}/api/d/3/item/17");
@@ -2102,8 +2172,9 @@ mod tests {
         let got = parse_group(&text, &base);
         assert_eq!(got.len(), 3);
         assert_eq!(got[0], absolute.to_string_lossy());
-        assert_eq!(got[1], base.join("b.mdx").to_string_lossy());
-        assert_eq!(got[2], base.join("sub/c.mdx").to_string_lossy());
+        // Missing next to the group file: kept raw for the `dicts:` search.
+        assert_eq!(got[1], "b.mdx");
+        assert_eq!(got[2], "sub/c.mdx");
     }
 
     #[test]

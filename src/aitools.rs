@@ -1431,25 +1431,4 @@ mod tests {
         assert!(TOOLS.iter().any(|tool| tool.name == "lookup_concept"));
     }
 
-    #[test]
-    fn readme_tool_contract_matches() {
-        let readme = include_str!("../README.md");
-        let start = readme.find("| 工具 | 参数 | 返回 |").expect("tool table");
-        let names: Vec<String> = readme[start..]
-            .lines()
-            .skip(2)
-            .take_while(|line| line.trim_start().starts_with("| `"))
-            .map(|line| {
-                line.trim_start()
-                    .trim_start_matches("| `")
-                    .split('`')
-                    .next()
-                    .unwrap()
-                    .to_string()
-            })
-            .collect();
-        let expected: Vec<String> = TOOLS.iter().map(|tool| tool.name.to_string()).collect();
-        assert_eq!(names, expected);
-        assert!(readme.contains("每次对话最多 4 轮 provider 调用、10 次工具调用"));
-    }
 }

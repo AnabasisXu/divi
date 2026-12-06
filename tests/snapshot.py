@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Record endpoint bytes for a behavior-preserving refactor.
 
-usage: snapshot.py <prev binary> <sample.mdx> <out dir>
+usage: snapshot.py <divi binary> <sample.mdx> <out dir>
 
 Writes one file per request. Diff two runs with `diff -r before after`; any
 change means the refactor moved observable behavior. Random entry draws are
@@ -39,7 +39,7 @@ def main():
         stderr=subprocess.STDOUT,
         text=True,
     )
-    base = f"http://127.0.0.1:{port}/mdx-preview"
+    base = f"http://127.0.0.1:{port}/divi"
     try:
         deadline = time.time() + 10
         while True:

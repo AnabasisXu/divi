@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Functional test CLI for prev.
+"""Functional test CLI for divi.
 
 Subcommands:
   corpus   pull the MDX test corpus (official fixtures + real dictionaries)
            from a remote host and unpack it
-  run      start prev against fixtures and exercise the CLI, parser, HTTP,
+  run      start divi against fixtures and exercise the CLI, parser, HTTP,
            WebSocket, hot-reload, multi-dictionary and AI chat contracts
   ui       run the browser workflow with Playwright (keyboard, focus, picker,
            right-hand AI chat panel)
   list     list test ids
 
 Examples:
-  prevtest.py corpus --host cloud --dest ~/divi-corpus --large
-  prevtest.py run --binary target/release/prev --corpus ~/divi-corpus
-  prevtest.py run --suite cli,parse --json out.json --junit out.xml
-  prevtest.py ui --artifacts ./artifacts
+  divitest.py corpus --host cloud --dest ~/divi-corpus --large
+  divitest.py run --binary target/release/divi --corpus ~/divi-corpus
+  divitest.py run --suite cli,parse --json out.json --junit out.xml
+  divitest.py ui --artifacts ./artifacts
 
 Only the Python standard library is required for `corpus` and `run`.
 `ui` needs playwright (`pip install playwright`) and a Chromium binary
-(defaults to /usr/bin/chromium, override with PREV_CHROMIUM).
+(defaults to /usr/bin/chromium, override with DIVI_CHROMIUM).
 """
 
 import argparse
@@ -48,9 +48,9 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_BIN = ROOT / "target" / "release" / "prev"
-DEFAULT_CORPUS = Path(os.environ.get("PREV_TEST_CORPUS", Path.home() / "divi-corpus"))
-DEFAULT_BASE = "/mdx-preview"
+DEFAULT_BIN = ROOT / "target" / "release" / "divi"
+DEFAULT_CORPUS = Path(os.environ.get("DIVI_TEST_CORPUS", Path.home() / "divi-corpus"))
+DEFAULT_BASE = "/divi"
 UTILS_SOURCE = (ROOT / "src" / "static" / "utils.js").read_text()
 
 FIXTURES = [
@@ -288,8 +288,8 @@ class Server:
             cmd += ["--base", self.base]
         cmd += self.extra
         env = os.environ.copy()
-        env.pop("PREVIEW_BASE", None)
-        for key in ("PREV_AI_URL", "PREV_AI_MODEL", "PREV_AI_KEY", "PREV_AI_REASONING"):
+        env.pop("DIVI_BASE", None)
+        for key in ("DIVI_AI_URL", "DIVI_AI_MODEL", "DIVI_AI_KEY", "DIVI_AI_REASONING"):
             env.pop(key, None)
         if self.env:
             env.update(self.env)
@@ -417,9 +417,9 @@ class Ctx:
         base = Path(args.workdir).expanduser() if args.workdir else None
         if base:
             base.mkdir(parents=True, exist_ok=True)
-            self.workdir = base / f"prevtest-{stamp}"
+            self.workdir = base / f"divitest-{stamp}"
         else:
-            self.workdir = Path(tempfile.mkdtemp(prefix=f"prevtest-{stamp}-"))
+            self.workdir = Path(tempfile.mkdtemp(prefix=f"divitest-{stamp}-"))
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.gen = self.workdir / "gen"
         self.gen.mkdir(parents=True, exist_ok=True)
@@ -429,13 +429,13 @@ class Ctx:
         root = self.corpus / "fixtures" / name
         files = sorted(root.rglob("*.mdx")) if root.exists() else []
         if not files:
-            raise Failure(f"missing fixture {name!r} under {root}; run: prevtest.py corpus")
+            raise Failure(f"missing fixture {name!r} under {root}; run: divitest.py corpus")
         return files[0]
 
     def dict_file(self, name, filename):
         p = self.corpus / "dicts" / name / filename
         if not p.exists():
-            raise Failure(f"missing dictionary {p}; run: prevtest.py corpus")
+            raise Failure(f"missing dictionary {p}; run: divitest.py corpus")
         return p
 
     def server(self, paths, **kwargs):
@@ -454,7 +454,7 @@ class Ctx:
 
 def run_cli(ctx, args, env=None, timeout=20):
     e = os.environ.copy()
-    e.pop("PREVIEW_BASE", None)
+    e.pop("DIVI_BASE", None)
     if env:
         e.update(env)
     return subprocess.run(
@@ -477,7 +477,7 @@ def run_cli_tty(ctx, args, env=None, timeout=20):
     import select
 
     e = os.environ.copy()
-    e.pop("PREVIEW_BASE", None)
+    e.pop("DIVI_BASE", None)
     e.pop("NO_COLOR", None)
     if env:
         e.update(env)
@@ -585,7 +585,7 @@ def build_fixtures(ctx):
 def _(ctx):
     p = run_cli(ctx, ["--version"])
     eq(p.returncode, 0, "exit code")
-    check(re.match(r"^prev \d+\.\d+\.\d+ \(built \d{4}-\d{2}-\d{2}", p.stdout), f"version output {p.stdout!r}")
+    check(re.match(r"^divi \d+\.\d+\.\d+ \(built \d{4}-\d{2}-\d{2}", p.stdout), f"version output {p.stdout!r}")
     eq(p.stderr, "", "stderr")
 
 
@@ -593,9 +593,9 @@ def _(ctx):
 def _(ctx):
     p = run_cli(ctx, ["--help"])
     eq(p.returncode, 0, "exit code")
-    contains(p.stdout, "usage: prev", "help text")
+    contains(p.stdout, "usage: divi", "help text")
     contains(p.stdout, "--base", "help text")
-    contains(p.stdout, "PREVIEW_BASE", "help text")
+    contains(p.stdout, "DIVI_BASE", "help text")
 
 
 @test("cli", "no_args")
@@ -649,14 +649,14 @@ def _(ctx):
 def _(ctx):
     srv = ctx.server([ctx.dict_file("machine-translate", "machine-translate.mdx")])
     line = srv.wait_line("headwords from")
-    check(re.search(r"prev: \d+ headwords from ", line), f"banner {line!r}")
+    check(re.search(r"divi: \d+ headwords from ", line), f"banner {line!r}")
 
 
 @test("cli", "banner_multi")
 def _(ctx):
     srv = ctx.server([ctx.gen / "multi"])
     line = srv.wait_line("dictionaries")
-    check(re.search(r"prev: 2 dictionaries, \d+ entries", line), f"banner {line!r}")
+    check(re.search(r"divi: 2 dictionaries, \d+ entries", line), f"banner {line!r}")
 
 
 @test("cli", "dedupe_inputs")
@@ -676,10 +676,10 @@ def _(ctx):
 
 @test("cli", "base_normalize")
 def _(ctx):
-    srv = ctx.server([ctx.fixture("basic")], base="mdx-preview/")
+    srv = ctx.server([ctx.fixture("basic")], base="divi/")
     r = http(srv.origin + "/")
     eq(r.status, 302, "root redirect")
-    eq(r.headers["location"], "/mdx-preview/", "location")
+    eq(r.headers["location"], "/divi/", "location")
     eq(srv.get("/").status, 200, "index under normalized base")
 
 
@@ -692,10 +692,10 @@ def _(ctx):
 
 @test("cli", "env_base")
 def _(ctx):
-    srv = ctx.server([ctx.fixture("basic")], base="/ignored", env={"PREVIEW_BASE": "/envbase"})
+    srv = ctx.server([ctx.fixture("basic")], base="/ignored", env={"DIVI_BASE": "/envbase"})
     eq(srv.get("/").status, 200, "cli base index")
     eq(http(srv.origin + "/envbase/api/parser").status, 404, "--base must win")
-    via_env = ctx.server([ctx.fixture("basic")], base=None, env={"PREVIEW_BASE": "/envbase"})
+    via_env = ctx.server([ctx.fixture("basic")], base=None, env={"DIVI_BASE": "/envbase"})
     eq(http(via_env.origin + "/envbase/api/parser").status, 200, "env default applies without --base")
 
 
@@ -718,7 +718,7 @@ def _(ctx):
     contains(p.stderr, "no readable dictionaries", "stderr")
 
 
-# A group file is the documented way to point `prev` at one dictionary without
+# A group file is the documented way to point `divi` at one dictionary without
 # touching the user's config; it also keeps the render tests from pulling in the
 # default group. tests/fixtures/tiny.mdx holds Chinese headwords, so look up
 # one that is actually present rather than inventing an ASCII word.
@@ -786,7 +786,7 @@ def _(ctx):
     out = ctx.gen / "service.out"
     err = ctx.gen / "service.err"
     env = os.environ.copy()
-    env.pop("PREVIEW_BASE", None)
+    env.pop("DIVI_BASE", None)
     cmd = [
         str(ctx.binary),
         "service",
@@ -795,7 +795,7 @@ def _(ctx):
         "--port",
         str(port),
         "--base",
-        "/prevtest",
+        "/divitest",
     ]
     with open(out, "w") as fo, open(err, "w") as fe:
         proc = subprocess.Popen(
@@ -808,7 +808,7 @@ def _(ctx):
         )
         time.sleep(0.3)
         eq(proc.poll(), None, "service exited while serving")
-        eq(http(f"http://127.0.0.1:{port}/prevtest/api/parser").status, 200, "service API")
+        eq(http(f"http://127.0.0.1:{port}/divitest/api/parser").status, 200, "service API")
     finally:
         if proc.poll() is None:
             proc.terminate()
@@ -937,17 +937,17 @@ def _(ctx):
     eq(css.headers.get("content-type"), "text/css; charset=utf-8", "css type")
     js = srv.get("/dist/utils.js")
     eq(js.status, 200, "utils.js")
-    # The asset is served verbatim and builds URLs from PREVIEW_MOUNT, so it
+    # The asset is served verbatim and builds URLs from DIVI_MOUNT, so it
     # must not be rewritten server-side whichever prefix is in use.
     eq(js.text, UTILS_SOURCE, "utils.js served verbatim")
     contains(index.text, 'href="dist/site.css"', "relative stylesheet")
-    contains(index.text, 'window.PREVIEW_MOUNT = "/mdx-preview"', "mount injected")
+    contains(index.text, 'window.DIVI_MOUNT = "/divi"', "mount injected")
     eq(srv.get("/dist/nope.js").status, 404, "unknown dist asset")
-    # The scope covers `/mdx-preview/...` only; the bare prefix redirects instead
+    # The scope covers `/divi/...` only; the bare prefix redirects instead
     # of 404 so a pasted URL without the trailing slash still works.
-    bare = http(srv.origin + "/mdx-preview")
+    bare = http(srv.origin + "/divi")
     eq(bare.status, 302, "bare prefix redirect")
-    eq(bare.headers["location"], "/mdx-preview/", "bare prefix location")
+    eq(bare.headers["location"], "/divi/", "bare prefix location")
 
 
 @test("http", "parser_contract")
@@ -1056,7 +1056,7 @@ def _(ctx):
 @test("http", "fallback_mdd_referer")
 def _(ctx):
     srv = ctx.server([ctx.corpus / "dicts" / "usage-qa"])
-    referer = srv.origin + "/mdx-preview/api/d/0/item/2"
+    referer = srv.origin + "/divi/api/d/0/item/2"
     r = srv.get("/Bookerly-Regular.ttf", {"Referer": referer})
     eq(r.status, 200, "root-absolute mdd resource via referer")
     eq(r.headers.get("content-type"), "font/ttf", "mdd mime")
@@ -1065,7 +1065,7 @@ def _(ctx):
 @test("http", "fallback_disk_referer")
 def _(ctx):
     srv = ctx.server([ctx.gen / "same"])
-    referer = srv.origin + "/mdx-preview/api/d/0/item/1"
+    referer = srv.origin + "/divi/api/d/0/item/1"
     r = srv.get("/same.css", {"Referer": referer})
     eq(r.status, 200, "root-absolute disk resource via referer")
     eq(r.text, "body{color:red}\n", "referer dictionary")
@@ -1188,7 +1188,7 @@ def _(ctx):
 @test("ws", "origin")
 def _(ctx):
     srv = ctx.server([ctx.fixture("basic")])
-    evil = WS("127.0.0.1", srv.port, "/mdx-preview/api/v1/ws/", origin="http://evil.example")
+    evil = WS("127.0.0.1", srv.port, "/divi/api/v1/ws/", origin="http://evil.example")
     eq(evil.status, 403, "cross-origin handshake")
     evil.close()
     same = srv.ws(origin=f"http://127.0.0.1:{srv.port}")
@@ -1286,7 +1286,7 @@ def _(ctx):
 def _(ctx):
     path = ctx.corpus / "dicts" / "bigdict" / "bigdict.mdx"
     if not path.exists():
-        return "missing bigdict; run `prevtest.py corpus --large`"
+        return "missing bigdict; run `divitest.py corpus --large`"
     perf_run(ctx, path, name="bigdict", budget_start=10.0, budget_item=150)
 
 
@@ -1607,7 +1607,7 @@ def ai_expect_status(stream, want, what="chat status"):
 
 
 def ai_chat_server(ctx, stub, paths=None):
-    env = {"PREV_AI_URL": stub.url, "PREV_AI_MODEL": "stub-model", "PREV_AI_KEY": "stub-key"}
+    env = {"DIVI_AI_URL": stub.url, "DIVI_AI_MODEL": "stub-model", "DIVI_AI_KEY": "stub-key"}
     return ctx.server(paths or [ctx.fixture("basic")], env=env)
 
 
@@ -1913,7 +1913,7 @@ def _(ctx):
             stream.close()
         bare.stop()
 
-        partial = ctx.server([ctx.fixture("basic")], env={"PREV_AI_URL": stub.url})
+        partial = ctx.server([ctx.fixture("basic")], env={"DIVI_AI_URL": stub.url})
         stream = ai_chat(partial, chat_messages(("user", "你好")))
         try:
             ai_expect_status(stream, 503, "url without model")
@@ -1927,7 +1927,7 @@ def _(ctx):
 @test("ai", "config_file")
 def _(ctx):
     stub = ChatStub(first_delay=0.02)
-    path = ctx.workdir / "divi-work.yml"
+    path = ctx.workdir / "divi-ai.yml"
     path.write_text(
         f"# test config\nai:\n  url: {stub.url}\n  model: file-model\n  reasoning: none\n",
         encoding="utf-8",
@@ -1953,7 +1953,7 @@ def _(ctx):
         srv2 = ctx.server(
             [ctx.fixture("basic")],
             extra=["--ai-config", str(path)],
-            env={"PREV_AI_MODEL": "env-model"},
+            env={"DIVI_AI_MODEL": "env-model"},
         )
         stream = ai_chat(srv2, chat_messages(("user", "环境变量覆盖")))
         ai_expect_status(stream, 200)
@@ -2056,7 +2056,7 @@ def run_chat_ui(ctx, args):
     except ImportError:
         return [Result("aiui.import", "aiui", "skip", 0.0, "playwright not installed (pip install playwright)")]
 
-    executable = os.environ.get("PREV_CHROMIUM", "/usr/bin/chromium")
+    executable = os.environ.get("DIVI_CHROMIUM", "/usr/bin/chromium")
     if not Path(executable).exists():
         executable = None
 
@@ -2208,7 +2208,7 @@ def run_chat_ui(ctx, args):
 
                 def chat_log():
                     return page.evaluate(
-                        "() => { try { return JSON.parse(localStorage.getItem('prev.chat.log.v1') || 'null') }"
+                        "() => { try { return JSON.parse(localStorage.getItem('divi.chat.log.v1') || 'null') }"
                         " catch (e) { return null } }"
                     )
 
@@ -2336,7 +2336,7 @@ def run_ui(ctx, args):
         shot_dir = ctx.artifacts / "ui"
         shot_dir.mkdir(parents=True, exist_ok=True)
 
-    executable = os.environ.get("PREV_CHROMIUM", "/usr/bin/chromium")
+    executable = os.environ.get("DIVI_CHROMIUM", "/usr/bin/chromium")
     if not Path(executable).exists():
         executable = None
 
@@ -2556,7 +2556,7 @@ def write_junit(path, results):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="prev functional test CLI")
+    ap = argparse.ArgumentParser(description="divi functional test CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     pc = sub.add_parser("corpus", help="pull and unpack the MDX test corpus")
@@ -2679,7 +2679,7 @@ def cmd_run(args):
         rx = re.compile(args.filter)
         selected = [t for t in selected if rx.search(t.id)]
     results = []
-    print(f"prevtest: {len(selected)} tests, binary={ctx.binary}, corpus={ctx.corpus}")
+    print(f"divitest: {len(selected)} tests, binary={ctx.binary}, corpus={ctx.corpus}")
     try:
         for t in selected:
             start = time.time()

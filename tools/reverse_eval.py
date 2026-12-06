@@ -10,9 +10,9 @@ Two modes:
             itself, through the configured provider or the local split. This is
             the end-to-end path: question in, ranked headwords out.
 
-    python3 tools/reverse_eval.py --mode plan --binary ./prev --dict idiom.mdx
-    python3 tools/reverse_eval.py --mode describe --binary ./prev --dict idiom.mdx \
-        --ai-config prev.yml
+    python3 tools/reverse_eval.py --mode plan --binary ./divi --dict idiom.mdx
+    python3 tools/reverse_eval.py --mode describe --binary ./divi --dict idiom.mdx \
+        --ai-config divi.yml
 
 `describe` also runs three questions with no correct answer; they pass when the
 answer is not complete, i.e. the tool does not pretend to have found one.
@@ -75,7 +75,7 @@ def run_describe(args, question):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", default="target/release/prev")
+    parser.add_argument("--binary", default="target/release/divi")
     parser.add_argument("--dict", required=True, help="idiom .mdx to search")
     parser.add_argument("--mode", choices=("plan", "describe"), default="plan")
     parser.add_argument("--ai-config", help="YAML config file with an ai: section")

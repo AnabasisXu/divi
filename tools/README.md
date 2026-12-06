@@ -1,11 +1,11 @@
-# prevtest — prev 的功能测试
+# divitest — divi 的功能测试
 
 单文件 Python CLI，只用标准库即可跑语料准备与全部非浏览器测试；UI 部分用 Playwright。
 
 ## 准备语料
 
 ```sh
-python3 tools/prevtest.py corpus --host cloud --dest ~/divi-corpus --large
+python3 tools/divitest.py corpus --host cloud --dest ~/divi-corpus --large
 ```
 
 从 `cloud:/data/dicts` 拉两类数据：
@@ -19,17 +19,17 @@ python3 tools/prevtest.py corpus --host cloud --dest ~/divi-corpus --large
 
 ```sh
 # 默认：cli,parse,http,ws,reload,multi
-python3 tools/prevtest.py run --binary target/release/prev --corpus ~/divi-corpus
+python3 tools/divitest.py run --binary target/release/divi --corpus ~/divi-corpus
 
 # 只跑一组，或按 id 过滤
-python3 tools/prevtest.py run --suite http --filter 'resource|mdd'
-python3 tools/prevtest.py run --suite cli,parse --json out.json --junit out.xml
+python3 tools/divitest.py run --suite http --filter 'resource|mdd'
+python3 tools/divitest.py run --suite cli,parse --json out.json --junit out.xml
 
 # 含性能（需要 bigdict）
-python3 tools/prevtest.py run --suite perf --corpus ~/divi-corpus
+python3 tools/divitest.py run --suite perf --corpus ~/divi-corpus
 
 # UI：需要 playwright + Chromium
-python3 tools/prevtest.py run --suite ui --artifacts ./artifacts
+python3 tools/divitest.py run --suite ui --artifacts ./artifacts
 ```
 
 `--suite all` 会依次跑功能、perf、ui。`list` 列出全部 id。
@@ -54,9 +54,9 @@ python3 tools/prevtest.py run --suite ui --artifacts ./artifacts
 `--gloss` 跑的是确定性内核：每个 `--gloss` 是一个概念，逗号分隔的多个词是同一概念的备选，概念之间是 AND。排序、置信和片段都由 Rust 决定，没有 provider 参与，同一条命令可以复现同一个答案。
 
 ```sh
-./prev idiom.mdx --gloss 穷 --gloss 迟钝 -n 5               # 文本输出
-./prev idiom.mdx --gloss 穷,困 --gloss 迟钝 --json          # 机器可读
-python3 tools/reverse_eval.py --binary ./prev --dict idiom.mdx
+./divi idiom.mdx --gloss 穷 --gloss 迟钝 -n 5               # 文本输出
+./divi idiom.mdx --gloss 穷,困 --gloss 迟钝 --json          # 机器可读
+python3 tools/reverse_eval.py --binary ./divi --dict idiom.mdx
 ```
 
 `reverse_eval.py` 有两种模式：
@@ -78,14 +78,14 @@ describe 的差距全部出在选词。模型给「智商/智力」，释义写�
 
 ```sh
 # 沙箱内
-cd ~/prev && cargo build --release --locked
-python3 tools/prevtest.py corpus --host cloud --dest ~/divi-corpus --large
-~/prev-venv/bin/python tools/prevtest.py run --suite all \
-  --binary target/release/prev --corpus ~/divi-corpus \
+cd ~/divi && cargo build --release --locked
+python3 tools/divitest.py corpus --host cloud --dest ~/divi-corpus --large
+~/prev-venv/bin/python tools/divitest.py run --suite all \
+  --binary target/release/divi --corpus ~/divi-corpus \
   --workdir ~/prev-work --artifacts ~/prev-artifacts
 ```
 
-Playwright 走系统 Chromium（`/usr/bin/chromium`），可用 `PREV_CHROMIUM` 覆盖；不需要 `playwright install`。
+Playwright 走系统 Chromium（`/usr/bin/chromium`），可用 `DIVI_CHROMIUM` 覆盖；不需要 `playwright install`。
 
 产物：`artifacts/ui/*.png` 每步截图，失败时另存 `*-failed.png` 和 `*-failed.html`；`--json` / `--junit` 给 CI 用。
 
@@ -96,4 +96,4 @@ Playwright 走系统 Chromium（`/usr/bin/chromium`），可用 `PREV_CHROMIUM` 
 - v1.2 容器：头部 adler32 与 key-info 长度规则此前只按 v2 处理
 - UTF-16 正文：记录曾按 UTF-8 lossy 解码
 - 根绝对路径磁盘 CSS：拼接前未去掉前导斜杠
-- `PREVIEW_BASE`：统一为 `--base` 优先，环境变量只作默认值
+- `DIVI_BASE`：统一为 `--base` 优先，环境变量只作默认值

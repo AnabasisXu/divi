@@ -3,14 +3,14 @@
 //! The YAML form mirrors tuider's `groups:` map:
 //!
 //! ```yaml
-//! dicts: /usr/share/prev/dicts
+//! dicts: /usr/share/divi/dicts
 //! group: 成语
 //! groups:
 //!   成语: [a.mdx, b.mdx]
 //! ai:
 //!   url: ...
 //!   model: ...
-//!   key: ${DUDU_API_KEY}
+//!   key: ${MOXUNA_API_KEY}
 //! ```
 //!
 //! Real environment variables override the file. A relative path in the YAML
@@ -21,22 +21,45 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Windows-style separators work on every platform, so one config file or
+/// group list loads under Linux and Windows alike.
+pub(crate) fn normalize_separators(raw: &str) -> String {
+    raw.replace('\\', "/")
+}
+
+/// Separator repair plus `~` expansion. Used wherever a path comes from text
+/// (the config, a group file) or from a shell that did not expand `~`.
+pub(crate) fn path_text(raw: &str) -> String {
+    expand_home(&normalize_separators(raw))
+}
+
+fn expand_home(raw: &str) -> String {
+    let Some(rest) = raw.strip_prefix("~/") else {
+        return raw.to_string();
+    };
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    home.join(rest).to_string_lossy().into_owned()
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Config {
-    /// `PREV_DICTS` equivalents: files or directories (recursive).
+    /// `DIVI_DICTS` equivalents: files or directories (recursive).
     pub dicts: Vec<String>,
-    /// `PREV_GROUP` equivalent: a group name or a path list.
+    /// `DIVI_GROUP` equivalent: a group name or a path list.
     pub group: Option<String>,
     /// Named groups: name -> files or directories.
     pub groups: BTreeMap<String, Vec<String>>,
-    /// `PREV_AI_*` raw values, `${NAME}` not yet expanded.
+    /// `DIVI_AI_*` raw values, `${NAME}` not yet expanded.
     pub ai: BTreeMap<String, String>,
-    /// The variable named by a `PREV_AI_KEY=${NAME}` reference.
+    /// The variable named by a `DIVI_AI_KEY=${NAME}` reference.
     pub key_reference: Option<String>,
 }
 
 impl Config {
-    /// Read one config file, then apply `PREV_*` environment overrides. A
+    /// Read one config file, then apply `DIVI_*` environment overrides. A
     /// missing file is an error; `None` means "environment only".
     pub(crate) fn read(path: Option<&Path>) -> Result<Config, String> {
         let mut config = match path {
@@ -78,13 +101,13 @@ impl Config {
 
     /// Real environment variables win over the file.
     fn apply_env(&mut self) {
-        if let Ok(value) = std::env::var("PREV_DICTS") {
+        if let Ok(value) = std::env::var("DIVI_DICTS") {
             self.dicts = split_list(&value);
         }
-        if let Ok(value) = std::env::var("PREV_GROUP") {
+        if let Ok(value) = std::env::var("DIVI_GROUP") {
             self.group = Some(value);
         }
-        for key in ["PREV_AI_URL", "PREV_AI_MODEL", "PREV_AI_KEY", "PREV_AI_REASONING"] {
+        for key in ["DIVI_AI_URL", "DIVI_AI_MODEL", "DIVI_AI_KEY", "DIVI_AI_REASONING"] {
             if let Ok(value) = std::env::var(key) {
                 self.ai.insert(key.to_string(), value);
             }
@@ -95,7 +118,7 @@ impl Config {
     /// An install without `dicts:` reads the packaged directory, recursively.
     fn fill_default_dicts(&mut self) {
         if self.dicts.is_empty() {
-            let packaged = PathBuf::from("/usr/share/prev/dicts");
+            let packaged = PathBuf::from("/usr/share/divi/dicts");
             if packaged.is_dir() {
                 self.dicts.push(packaged.to_string_lossy().into_owned());
             }
@@ -105,7 +128,7 @@ impl Config {
     fn note_key_reference(&mut self) {
         self.key_reference = self
             .ai
-            .get("PREV_AI_KEY")
+            .get("DIVI_AI_KEY")
             .and_then(|raw| name_in_braces(raw.trim()));
     }
 }
@@ -147,10 +170,10 @@ fn from_yaml(text: &str, path: &Path) -> Result<Config, String> {
     }
     if let Some(value) = map.get("ai").and_then(serde_yaml::Value::as_mapping) {
         for (field, env_key) in [
-            ("url", "PREV_AI_URL"),
-            ("model", "PREV_AI_MODEL"),
-            ("key", "PREV_AI_KEY"),
-            ("reasoning", "PREV_AI_REASONING"),
+            ("url", "DIVI_AI_URL"),
+            ("model", "DIVI_AI_MODEL"),
+            ("key", "DIVI_AI_KEY"),
+            ("reasoning", "DIVI_AI_REASONING"),
         ] {
             if let Some(value) = value.get(field).and_then(serde_yaml::Value::as_str) {
                 config.ai.insert(env_key.to_string(), value.to_string());
@@ -174,16 +197,17 @@ fn list_of_paths(value: &serde_yaml::Value, base: &Path) -> Vec<String> {
     };
     raw.into_iter()
         .map(|raw| {
+            let raw = path_text(&raw);
             let path = PathBuf::from(&raw);
             if path.is_absolute() {
                 return raw;
             }
-            // A bare name is left for the dictionary search path to resolve,
-            // so `groups: 成语: [成语词典]` works without an absolute
-            // path. Anything with a separator, or a file next to the config,
-            // resolves against the config directory.
+            // A file next to the config resolves against the config
+            // directory. Anything else keeps its raw text so the dictionary
+            // search path can find it below a `dicts:` root, even when it is
+            // a relative sub-path instead of a bare name.
             let joined = base.join(&path);
-            if path.components().count() > 1 || joined.exists() {
+            if joined.exists() {
                 joined.to_string_lossy().into_owned()
             } else {
                 raw
@@ -198,25 +222,27 @@ mod tests {
 
     #[test]
     fn yaml_groups_and_ai_reference() {
-        let dir = std::env::temp_dir().join(format!("prev-config-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("divi-config-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("prev.yml");
+        let path = dir.join("divi.yml");
         fs::write(
             &path,
-            "dicts: /usr/share/prev/dicts\ngroup: 成语\ngroups:\n  成语:\n    - a.mdx\n    - sub/b.mdx\n  eng: c.mdx\nai:\n  url: https://example.test/v1/chat/completions\n  model: m\n  key: ${DADA_KEY}\n  reasoning: medium\n",
+            "dicts: /usr/share/divi/dicts\ngroup: 成语\ngroups:\n  成语:\n    - a.mdx\n    - sub/b.mdx\n  eng: c.mdx\nai:\n  url: https://example.test/v1/chat/completions\n  model: m\n  key: ${DADA_KEY}\n  reasoning: medium\n",
         )
         .unwrap();
         let config = Config::read(Some(&path)).unwrap();
-        assert_eq!(config.dicts, vec!["/usr/share/prev/dicts"]);
+        assert_eq!(config.dicts, vec!["/usr/share/divi/dicts"]);
         assert_eq!(config.group.as_deref(), Some("成语"));
+        // Neither file exists next to the config, so both stay raw and are
+        // left for the `dicts:` search path.
         assert_eq!(
             config.groups["成语"],
-            vec!["a.mdx".to_string(), dir.join("sub/b.mdx").to_string_lossy().into_owned()]
+            vec!["a.mdx".to_string(), "sub/b.mdx".to_string()]
         );
         assert_eq!(config.groups["eng"], vec!["c.mdx".to_string()]);
-        assert_eq!(config.ai["PREV_AI_MODEL"], "m");
-        assert_eq!(config.ai["PREV_AI_REASONING"], "medium");
+        assert_eq!(config.ai["DIVI_AI_MODEL"], "m");
+        assert_eq!(config.ai["DIVI_AI_REASONING"], "medium");
         assert_eq!(config.key_reference.as_deref(), Some("DADA_KEY"));
         let _ = fs::remove_dir_all(&dir);
     }
