@@ -11,7 +11,7 @@
 ```sh
 prev dictionary.mdx          # 浏览器：词表、词条、多词典
 prev 穷而后工                 # 终端：按词典自带 CSS 排版
-prev -s 穷 --gloss 迟钝 -n 5  # 按意思找词，离线
+prev -s 穷 --gloss 迟钝 -n 5  # 终端：按概念找词，离线
 ```
 
 终端命令读取 `prev.yml` 里的词典组，配置见[快速开始](#快速开始)。只有一本词典时，用 `prev dictionary.mdx` 起网页。
