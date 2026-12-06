@@ -4,7 +4,7 @@
 [![release](https://img.shields.io/github/v/release/AnabasisXu/prev?display_name=tag)](https://github.com/AnabasisXu/prev/releases)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#许可证)
 
-单文件 MDict（`.mdx` / `.mdd`）浏览器。一个二进制，离线打开词典：浏览器看词条，终端查词，按意思找词。
+单文件 MDict（`.mdx` / `.mdd`）浏览器。一个二进制，离线打开词典：浏览器看词条；终端查词、按意思找词。
 
 <img src="docs/assets/prev-cli.gif" width="900" alt="终端查词与离线反查演示">
 
@@ -214,6 +214,21 @@ prev /usr/share/prev/dicts --port 8080 --base ""
 - 拖选文本时焦点留在词条内，Ctrl+C 复制的仍是词条内容。
 - 若焦点确实在词条 iframe 里（例如用 Surfingkeys 的 `w` 选择 frame），按键由该 frame 内的 Surfingkeys 实例处理：`f` 只提示这个 frame 里的链接（prev 的词条通常没有链接，所以看起来没反应），其余映射也只作用于该 frame。用 `w` 回到顶层即可恢复。
 - Surfingkeys 在每个 iframe 中第一次按键会先完成一次初始化（这次按键被吞掉），因此 frame 内偶尔第一次按键无响应。
+
+## 终端与网页
+
+两边共用解析器、AI 工具循环和 `@@@LINK` 跟随，入口不同。
+
+| 能力 | 终端 | 网页 |
+|---|---|---|
+| 查词 | 精确命中，再每本最多 3 条前缀 | 子串过滤，分页，可切正则 |
+| 范围 | 所有已加载词典 | 当前词典，`Alt+M` 联合 |
+| 离线反查 | `prev -s ... --gloss ...` | 无直接入口，AI 面板可调 `reverse_lookup` |
+| 导出 | 无 | `Alt+E` |
+| 随机词 | 无 | `F5` |
+| 正序/倒序 | 无 | `Alt+R` |
+| 单本切换 | `-g` 启动时选 | `Alt+1…9`、`Ctrl+P` |
+| AI 上下文 | 一问一答，没有当前词条 | 多轮，带当前词条 |
 
 ## 实现要点
 
