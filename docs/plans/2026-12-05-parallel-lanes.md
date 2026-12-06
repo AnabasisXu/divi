@@ -8,7 +8,7 @@
 - 本轮不改 URL、WebSocket、配置 schema 这类共享契约。
 - 不重写现有模块，只做解锁并行所需的拆分。
 
-**状态：** 0.2.5 发布优先。I1、I2 与功能线顺延到 0.3.0。LZO 不支持（2026-12-06 决定），L1 取消。
+**状态：** 0.2.5 发布优先。I1、I2 与功能线顺延到 0.3.0。LZO 不支持（2026-12-06 决定），L1 取消。旧版 `KEY=VALUE` 配置已移除。
 
 ## 为什么改版
 
@@ -223,7 +223,7 @@ python3 tools/prevtest.py run --binary target/lanes/L6/prev --corpus /data/corpu
 | 波次 2 | L3 | `src/ai.rs`、`src/chat.rs`、`src/aitools.rs`、`src/reverse.rs`、`src/gloss.rs`、`src/config.rs`、`tools/prevtest_suites/ai.py`、`tools/prevtest_suites/aiui.py`、`tools/reverse_eval.py`、`tools/rev-cases.json`、`bench/` |
 | 波次 2 | L4 | `src/static/`、`tools/prevtest_suites/ui.py` |
 | 波次 2 | L6 | `README.md`、`docs/plans/` |
-| 全程冻结 | 无 | `prev.env.example`、`prev.yml.example`、`src/log.rs` |
+| 全程冻结 | 无 | `prev.yml.example`、`src/log.rs` |
 
 `term_render.rs` 在 I1 合并后从 I1 转给 L2。`aitools.rs` 与 `reverse.rs` 在 I1 合并后转给 L3。`main.rs` 在 I1 合并后转给集成 owner。
 

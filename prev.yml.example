@@ -1,6 +1,5 @@
 # prev 配置：词典与 AI provider 写在同一个文件里。
 # 默认位置 ~/.config/prev/prev.yml（Windows: %APPDATA%\prev\prev.yml）。
-# 旧的 KEY=VALUE 形式仍然可读，见 prev.env.example。
 
 # 去哪找词典：目录会递归加载所有子目录里的 .mdx。
 # 省略时默认 /usr/share/prev/dicts。

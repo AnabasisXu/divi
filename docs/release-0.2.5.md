@@ -20,6 +20,10 @@ cargo build --release
 prev dictionary.mdx
 ```
 
+## 破坏性变更
+
+- 配置只读 `prev.yml`。旧版 `KEY=VALUE` 文件和 `prev.env` 默认回退不再读取。
+
 ## 0.2.2 之后
 
 - CLI 查词、`-d` 问答、`-s --gloss` 反查。

@@ -1,6 +1,6 @@
 //! One config file for dictionaries and the AI provider.
 //!
-//! Two shapes are accepted. The YAML form mirrors tuider's `groups:` map:
+//! The YAML form mirrors tuider's `groups:` map:
 //!
 //! ```yaml
 //! dicts: /usr/share/prev/dicts
@@ -13,10 +13,9 @@
 //!   key: ${DUDU_API_KEY}
 //! ```
 //!
-//! The env form is the original `KEY=VALUE` file, still read for
-//! `--ai-config` and existing installs. Real environment variables override
-//! both. A relative path in the YAML form is resolved against the file's
-//! directory, the same rule group files use.
+//! Real environment variables override the file. A relative path in the YAML
+//! form is resolved against the file's directory, the same rule group files
+//! use.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -47,11 +46,7 @@ impl Config {
                 }
                 let text = fs::read_to_string(path)
                     .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-                if is_yaml(path) {
-                    from_yaml(&text, path)?
-                } else {
-                    from_env(&text)
-                }
+                from_yaml(&text, path)?
             }
             None => Config::default(),
         };
@@ -61,8 +56,7 @@ impl Config {
     }
 
     /// Merge an explicit `--ai-config` file over the default one. Dictionary
-    /// paths and groups survive an AI-only file, which is how `divi-work.env`
-    /// has always worked.
+    /// paths and groups survive an AI-only file.
     pub(crate) fn merge(mut self, over: Config) -> Config {
         if !over.dicts.is_empty() {
             self.dicts = over.dicts;
@@ -82,8 +76,7 @@ impl Config {
         self
     }
 
-    /// Real environment variables win over the file, the same rule the env
-    /// form always had.
+    /// Real environment variables win over the file.
     fn apply_env(&mut self) {
         if let Ok(value) = std::env::var("PREV_DICTS") {
             self.dicts = split_list(&value);
@@ -117,13 +110,6 @@ impl Config {
     }
 }
 
-fn is_yaml(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
-        Some("yml") | Some("yaml")
-    )
-}
-
 fn split_list(value: &str) -> Vec<String> {
     std::env::split_paths(value)
         .map(|path| path.to_string_lossy().into_owned())
@@ -135,22 +121,6 @@ fn name_in_braces(raw: &str) -> Option<String> {
     raw.strip_prefix("${")
         .and_then(|rest| rest.strip_suffix('}'))
         .map(str::to_string)
-}
-
-fn from_env(text: &str) -> Config {
-    let mut config = Config::default();
-    for (key, value) in crate::ai::parse_env_raw(text) {
-        match key.as_str() {
-            "PREV_DICTS" => config.dicts = split_list(&value),
-            "PREV_GROUP" => config.group = Some(value),
-            key if key.starts_with("PREV_AI_") => {
-                config.ai.insert(key.to_string(), value);
-            }
-            _ => {}
-        }
-    }
-    config.note_key_reference();
-    config
 }
 
 fn from_yaml(text: &str, path: &Path) -> Result<Config, String> {
@@ -251,11 +221,4 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn env_file_still_reads_dicts_and_group() {
-        let config = from_env("PREV_DICTS=/a:/b\nPREV_GROUP=成语\nPREV_AI_REASONING=none\n");
-        assert_eq!(config.dicts, vec!["/a", "/b"]);
-        assert_eq!(config.group.as_deref(), Some("成语"));
-        assert_eq!(config.ai["PREV_AI_REASONING"], "none");
-    }
 }

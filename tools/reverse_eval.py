@@ -12,7 +12,7 @@ Two modes:
 
     python3 tools/reverse_eval.py --mode plan --binary ./prev --dict idiom.mdx
     python3 tools/reverse_eval.py --mode describe --binary ./prev --dict idiom.mdx \
-        --ai-config divi-work.env
+        --ai-config prev.yml
 
 `describe` also runs three questions with no correct answer; they pass when the
 answer is not complete, i.e. the tool does not pretend to have found one.
@@ -78,7 +78,7 @@ def main():
     parser.add_argument("--binary", default="target/release/prev")
     parser.add_argument("--dict", required=True, help="idiom .mdx to search")
     parser.add_argument("--mode", choices=("plan", "describe"), default="plan")
-    parser.add_argument("--ai-config", help="env-style file with PREV_AI_*")
+    parser.add_argument("--ai-config", help="YAML config file with an ai: section")
     parser.add_argument("--limit", type=int, default=5)
     parser.add_argument("--json", help="write the rows here")
     parser.add_argument("--cases", help="JSON file with positive/negative cases")

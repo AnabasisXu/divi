@@ -50,7 +50,7 @@ fn retryable(error: &AiError) -> bool {
     matches!(error, AiError::Transport(_))
 }
 
-/// Provider endpoint, read from an env-style file and the environment.
+/// Provider endpoint, read from the YAML config and the environment.
 #[derive(Clone)]
 pub(crate) struct AiConfig {
     /// Complete `chat/completions` URL.

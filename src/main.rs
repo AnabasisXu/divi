@@ -977,7 +977,7 @@ fn help(explicit: Option<&Path>) -> ! {
          \x20 --json             one machine-readable object\n\
          \x20 --color            force ANSI colour on stdout\n\
          \x20 --no-color         plain text; also honours $NO_COLOR\n\
-         \x20 --ai-config FILE   read this YAML or env config instead\n\
+         \x20 --ai-config FILE   read this YAML config instead\n\
          \x20 --port N           listen port on 127.0.0.1 (default 3030)\n\
          \x20 --base PATH        public mount prefix (default /mdx-preview)\n\
          \x20 -h, --help         show this help\n\
@@ -1497,23 +1497,15 @@ fn user_config_dir() -> PathBuf {
 }
 
 /// The one config file. The explicit flag and `PREV_AI_CONFIG` still win; the
-/// default is `prev.yml` in the user config directory, or an existing
-/// `prev.env` there. Nothing else is consulted: no working-directory file, no
-/// `/etc` copy, no legacy `ai.env`. One path decides the endpoint that
-/// receives the key.
+/// default is `prev.yml` in the user config directory. Nothing else is
+/// consulted: no working-directory file, no `/etc` copy, no legacy `ai.env`.
+/// One path decides the endpoint that receives the key.
 fn default_ai_config() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PREV_AI_CONFIG") {
         return Some(PathBuf::from(path));
     }
-    // Prefer the YAML shape; keep reading an existing env file so installs
-    // configured by prevcfg keep working.
-    let dir = user_config_dir().join("prev");
-    let yaml = dir.join("prev.yml");
-    if yaml.is_file() {
-        return Some(yaml);
-    }
-    let env = dir.join("prev.env");
-    env.is_file().then_some(env)
+    let yaml = user_config_dir().join("prev").join("prev.yml");
+    yaml.is_file().then_some(yaml)
 }
 
 #[actix_web::main]

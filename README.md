@@ -38,8 +38,8 @@ prev ~/Dictionaries            # 递归加载目录下所有 .mdx
 
 | 平台 | 路径 |
 |---|---|
-| Linux | `$XDG_CONFIG_HOME/prev/prev.yml`，其次同目录已有的 `prev.env` |
-| Windows | `%APPDATA%\prev\prev.yml`，其次同目录已有的 `prev.env` |
+| Linux | `$XDG_CONFIG_HOME/prev/prev.yml` |
+| Windows | `%APPDATA%\prev\prev.yml` |
 
 YAML 形式对应 tuider 的 `groups:` 结构，词典组写在同一份文件里：
 
@@ -71,12 +71,7 @@ prev service -g eng           # 只起服务，不做查词（service 必须是�
 
 `groups:` 的键就是组名，值可以是文件，也可以是目录；相对路径按配置文件所在目录解析。没写 `dicts:` 时默认读 `/usr/share/prev/dicts`。裸名解析只在输入不是已存在的路径时发生，显式路径永远优先；同名取第一个匹配。真实环境变量 `PREV_DICTS`、`PREV_GROUP` 覆盖文件里的值。
 
-旧版 `KEY=VALUE` 配置文件仍然可以读，`--ai-config FILE` 也能指向 `.env` 或 `.yml`：
-
-```sh
-PREV_DICTS=/usr/share/prev/dicts
-PREV_GROUP=成语词典
-```
+配置文件只读 YAML。旧版 `KEY=VALUE` 文件和 `prev.env` 不再读取。
 
 组名还可以来自组文件：`$PREVIEW_GROUP_DIR/NAME.txt` 一行一个路径，`#` 起注释，相对路径按组文件所在目录解析；`-g ./path/file.txt` 也可直接给文件；`-g 成语词典` 直接选中词典名。判断顺序是配置里的 `groups:`、已存在的文件、`NAME.txt`、词典名。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束。
 
@@ -255,8 +250,8 @@ prev /usr/share/prev/dicts --port 8080 --base ""
 右侧面板和 `prev -d` 走同一个工具循环。回答不是凭模型记忆：服务端把词典做成只读工具交给模型，模型先查词头、再读正文，最后给出带引用的回答。网页端引用可点击，在中栏打开原词条；命令行端答案写 stdout，工具行与引用写 stderr，`--json` 输出与网页 `done` 事件同字段的一个对象。
 
 ```sh
-prev -d "穷困的诗人写得更好" --ai-config prev.env
-prev -d "穷困的诗人写得更好" --json --ai-config prev.env
+prev -d "穷困的诗人写得更好" --ai-config prev.yml
+prev -d "穷困的诗人写得更好" --json --ai-config prev.yml
 ```
 
 问题最多 2000 字。这个功能**默认关闭**：不设 `PREV_AI_URL` 与 `PREV_AI_MODEL` 时 `prev` 完全不联网，网页 `POST {base}/api/ai/chat` 返回 503，`prev -d` 报 `ai provider not configured` 并退出 1。没有内置模型。
@@ -275,7 +270,6 @@ prev dictionary.mdx
 
 ```
 prev.yml.example
-prev.env.example
 ```
 
 `ai:` 段写 provider；密钥用 `${NAME}` 引用，prev 自己从环境变量展开，变量不存在时按空值处理，因此密钥可以不写进文件：
@@ -288,9 +282,9 @@ ai:
   reasoning: none
 ```
 
-`--ai-config FILE` 也接受旧的 `KEY=VALUE` 文件（`prev.env.example` 是模板），空行和整行 `#` 注释会被忽略。systemd 的 `EnvironmentFile=` 和 docker 的 `--env-file` 不会展开 `${NAME}`，必须让 prev 自己读配置。
+`--ai-config FILE` 只接受 YAML；空行和整行 `#` 注释会被忽略。systemd 的 `EnvironmentFile=` 和 docker 的 `--env-file` 不会展开 `${NAME}`，必须让 prev 自己读配置。
 
-不传 `--ai-config` 时只读一个默认文件：`$XDG_CONFIG_HOME/prev/prev.yml`（默认 `~/.config/prev/prev.yml`），没有该文件时读同目录的 `prev.env`；Windows 是 `%APPDATA%\prev\prev.yml`。环境变量 `PREV_AI_CONFIG` 指向的文件优先。
+不传 `--ai-config` 时只读一个默认文件：`$XDG_CONFIG_HOME/prev/prev.yml`（默认 `~/.config/prev/prev.yml`）；Windows 是 `%APPDATA%\prev\prev.yml`。没有该文件时只用环境变量，不再回退到 `prev.env`。环境变量 `PREV_AI_CONFIG` 指向的文件优先。
 
 真实 `PREV_AI_*` 环境变量会覆盖文件里的同名项，方便容器或 systemd 临时改配置。
 
@@ -380,7 +374,7 @@ AI 查释义走 `search_glosses`，每本词典第一次调用时建一张「字
 `反查成语典` 这类词典的条目按概念列成语。把它和主词典一起启动：
 
 ```sh
-prev main.mdx "00 反查/反查成语典/反查成语典.mdx" --ai-config prev.env
+prev main.mdx "00 反查/反查成语典/反查成语典.mdx" --ai-config prev.yml
 ```
 
 模型用 `lookup_concept` 查它：`concept=贫穷`、`also=文学`，先按原词取条目求交，为空时再按「共享一个字的关键词」扩展，返回成语名和一句释义。实测「贫穷 ∩ 文学」得到 17 条，含 `穷而后工`。词典 id 按路径排序，`00 反查` 在前，通常是 0。
@@ -555,7 +549,7 @@ python3 tests/smoke.py target/release/prev /path/to/sample.mdx
 
 ## 更新记录
 
-- **0.2.5**：CLI 查词按词典自带 CSS 渲染终端文本；`prev -d` 与网页共用 AI 工具循环；`prev -s --gloss` 离线按意思找词；配置文件合并为 `prev.yml` 并支持 `groups:`；补 `--json`、`-g`、`--color`、日志与导出。
+- **0.2.5**：CLI 查词按词典自带 CSS 渲染终端文本；`prev -d` 与网页共用 AI 工具循环；`prev -s --gloss` 离线按意思找词；配置文件合并为 `prev.yml`，支持 `groups:`，旧版 `KEY=VALUE` 不再读取；补 `--json`、`-g`、`--color`、日志与导出。
 - **0.2.2**：`--version` 打印构建时间；修复 Surfingkeys 抢焦点、切换词典后光标不回搜索框、选择器方向键与 Enter。
 - **0.2.1**：新增 `prev --version` / `-V`；Linux 增加静态 musl 产物（老发行版可直接运行）；采用 MIT OR Apache-2.0 双许可；tag push 由 CI 自动构建并发布 release。
 - **0.2.0**：一次加载多部词典（`.mdx` 文件或目录，递归含子目录）；接口按词典命名空间化并加入词典切换器；词表索引按词典惰性构建，目录模式启动为毫秒级；跳转条改为等距覆盖并随左栏宽度自适应；点击词条后焦点回到外壳，Surfingkeys 继续可用；支持同目录 CSS/JS 覆盖与保存后热重载，`entry://` / `sound://` 链接触发词条与资源跳转；损坏的 `.mdx` / `.mdd` 报错并跳过而不是崩溃。

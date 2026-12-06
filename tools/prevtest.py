@@ -1893,9 +1893,9 @@ def _(ctx):
 @test("ai", "config_file")
 def _(ctx):
     stub = ChatStub(first_delay=0.02)
-    path = ctx.workdir / "divi-work.env"
+    path = ctx.workdir / "divi-work.yml"
     path.write_text(
-        f"# test config\nPREV_AI_URL={stub.url}\nPREV_AI_MODEL=file-model\nPREV_AI_REASONING=none\n",
+        f"# test config\nai:\n  url: {stub.url}\n  model: file-model\n  reasoning: none\n",
         encoding="utf-8",
     )
     srv = None
@@ -1913,7 +1913,7 @@ def _(ctx):
 
     # Environment variables override the same keys in the file.
     stub2 = ChatStub(first_delay=0.02)
-    path.write_text(f"PREV_AI_URL={stub2.url}\nPREV_AI_MODEL=file-model\n", encoding="utf-8")
+    path.write_text(f"ai:\n  url: {stub2.url}\n  model: file-model\n", encoding="utf-8")
     srv2 = None
     try:
         srv2 = ctx.server(
