@@ -1031,7 +1031,12 @@ def _(ctx):
     r = srv.get("/api/d/0/res/Bookerly-Regular.ttf")
     eq(r.status, 200, "mdd font")
     eq(r.headers.get("content-type"), "font/ttf", "mdd mime")
-    check("max-age=3600" in r.headers.get("cache-control", ""), "mdd cache policy")
+    cache = r.headers.get("cache-control", "")
+    check("no-cache" in cache and "max-age" not in cache, "mdd cache policy")
+    etag = r.headers.get("etag")
+    check(etag, "mdd etag")
+    again = srv.get("/api/d/0/res/Bookerly-Regular.ttf", {"If-None-Match": etag})
+    eq(again.status, 304, "mdd revalidate")
     check(r.body[:4] == b"\x00\x01\x00\x00", "mdd font bytes")
     eq(srv.get("/api/d/0/res/ate.css").status, 404, "missing mdd resource")
 
@@ -1360,11 +1365,13 @@ def ai_chunk(content):
 
 
 class ChatStub:
-    """OpenAI-compatible stub for the two-round `/api/ai/chat` flow.
+    """OpenAI-compatible stub for the multi-round `/api/ai/chat` flow.
 
     Round 1 is non-streaming. With `tool_calls` scripted it answers one
-    assistant turn carrying those calls; otherwise it answers `fast_text`,
-    which the server forwards as the fast path's single delta.
+    assistant turn carrying those calls on the first non-streaming request.
+    Later non-streaming rounds answer `fast_text`, which lets a test model
+    stop asking for tools. Without `tool_calls` it answers `fast_text` on the
+    first request, which the server forwards as the fast path's single delta.
     Round 2 is streaming: `deltas` go out as content chunks, then a finish
     chunk and `[DONE]`.
 
@@ -1384,6 +1391,7 @@ class ChatStub:
     ):
         self.fast_text = fast_text
         self.tool_calls = [dict(c) for c in tool_calls] if tool_calls else None
+        self.tool_calls_sent = False
         self.deltas = list(deltas) if deltas is not None else list(AI_DELTAS)
         self.first_delay = first_delay
         self.gap = gap
@@ -1457,7 +1465,8 @@ class ChatStub:
                     except (BrokenPipeError, ConnectionResetError):
                         pass
                     return
-                if stub.tool_calls:
+                if stub.tool_calls and not stub.tool_calls_sent:
+                    stub.tool_calls_sent = True
                     calls = [
                         {
                             "id": f"call_{i}",
@@ -1739,14 +1748,16 @@ def _(ctx):
     eq(cite["k_id"], k_id, "citation k_id")
     eq(cite["name"], name, "citation dictionary name")
     done = ai_done(events)
-    eq(done["rounds"], 2, "rounds")
+    eq(done["rounds"], 3, "rounds")
     eq(done["tool_calls"], 1, "tool calls")
-    eq(len(stub.requests), 2, "provider calls")
-    first, second = stub.requests
+    eq(len(stub.requests), 3, "provider calls")
+    first, second, third = stub.requests
     eq(first["stream"], False, "round 1 stream flag")
     eq(first["body"].get("tool_choice"), "required", "round 1 tool_choice")
-    eq(second["stream"], True, "round 2 stream flag")
-    eq(second["body"].get("tool_choice"), "none", "round 2 tool_choice")
+    eq(second["stream"], False, "round 2 stream flag")
+    eq(second["body"].get("tool_choice"), "auto", "round 2 tool_choice")
+    eq(third["stream"], True, "round 3 stream flag")
+    eq(third["body"].get("tool_choice"), "none", "round 3 tool_choice")
     msgs = second["body"]["messages"]
     check(
         any(m.get("role") == "assistant" and m.get("tool_calls") for m in msgs),
@@ -1784,9 +1795,9 @@ def _(ctx):
     ai_order(names, "tool", "delta")
     eq(ai_answer(events), "".join(AI_DELTAS), "answer text")
     done = ai_done(events)
-    eq(done["rounds"], 2, "rounds")
+    eq(done["rounds"], 3, "rounds")
     eq(done["tool_calls"], 2, "tool calls")
-    eq(len(stub.requests), 2, "provider calls")
+    eq(len(stub.requests), 3, "provider calls")
     results = ai_tool_results(stub.requests[1]["body"])
     eq(len(results), 2, f"tool messages: {results}")
     entry = results[0]
@@ -1823,7 +1834,7 @@ def _(ctx):
     eq(tools[0]["name"], "search_entries", "tool name")
     eq(tools[0]["status"], "ok", "tool status")
     check("命中" in tools[0]["summary"], f"tool summary {tools[0]}")
-    eq(len(stub.requests), 2, "provider calls")
+    eq(len(stub.requests), 3, "provider calls")
     results = ai_tool_results(stub.requests[1]["body"])
     eq(len(results), 1, f"tool messages: {results}")
     data = results[0].get("data") or {}
@@ -1855,7 +1866,7 @@ def _(ctx):
     eq(ai_answer(events), "".join(AI_DELTAS), "answer text")
     eq(len([e for e in events if e.event == "citation"]), 0, "citations for a missing word")
     done = ai_done(events)
-    eq(done["rounds"], 2, "rounds")
+    eq(done["rounds"], 3, "rounds")
     eq(done["tool_calls"], 1, "tool calls")
     results = ai_tool_results(stub.requests[1]["body"])
     eq(len(results), 1, f"tool messages: {results}")

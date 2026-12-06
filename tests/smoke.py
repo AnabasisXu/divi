@@ -172,7 +172,7 @@ def main():
             html = get(f"{base}/api/d/{i}/item/1").decode()
             want = f'<base href="/mdx-preview/api/d/{i}/res/" />'
             assert want in html, html[:300]
-            hits = json.loads(get(f"{base}/api/d/{i}/lookup/ab"))
+            hits = json.loads(get(f"{base}/api/d/{i}/lookup/al"))
             assert hits["items"], hits
 
         # Entry text must come from the right record block, not from garbage.
@@ -216,7 +216,7 @@ def main():
             ws_send(s, {"id": 1, "method": "suggest_words", "dict": 0, "params": ["", 0, False]})
             reply = ws_recv(s)
             assert reply["result"]["items"], reply
-            ws_send(s, {"id": 2, "method": "suggest_words", "dict": 1, "params": ["ab", 0, False]})
+            ws_send(s, {"id": 2, "method": "suggest_words", "dict": 1, "params": ["al", 0, False]})
             reply = ws_recv(s)
             assert reply["result"]["items"], reply
             ws_send(s, {"id": 3, "method": "random", "dict": 0, "params": []})

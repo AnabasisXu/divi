@@ -1011,6 +1011,7 @@ fn help(explicit: Option<&Path>) -> ! {
          \x20 --ai-config FILE   read this YAML config instead\n\
          \x20 --port N           listen port on 127.0.0.1 (default 3030)\n\
          \x20 --base PATH        public mount prefix (default /mdx-preview)\n\
+         \x20                    $PREVIEW_BASE supplies the default\n\
          \x20 -h, --help         show this help\n\
          \x20 -V, --version      print the version\n\
          \n\
