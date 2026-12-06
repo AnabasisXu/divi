@@ -451,10 +451,13 @@ data: {"message":"provider timeout","partial":true}
 | `list_dictionaries` | 无 | `{items:[{id,name,count}]}` |
 | `search_words` | `query`, `limit?` | `{items:[{dict,name,k_id,word}]}`，最多 10 条 |
 | `search_entries` | `headword_prefix`, `text?`, `dict?`, `limit?`, `offset?` | `{items:[{dict,name,k_id,word,snippet}],total,scanned,has_more}` |
+| `search_glosses` | `text`, `also?`, `dict?`, `limit?`, `offset?` | 命中词头与正文片段 |
+| `lookup_concept` | `concept`, `also?`, `dict?`, `limit?` | 反查辞典里的成语与一句释义 |
+| `reverse_lookup` | `groups`, `head_terms?`, `dict?` | 按概念组求交后的排序结果 |
 | `get_entry` | `dict`, `k_id` | `{dict,name,k_id,word,text,truncated}` |
 | `lookup_word` | `word`, `dict?` | `get_entry` 的结果，或 `{found:false}` |
 
-- 每次对话最多 2 次 provider 调用、6 次工具调用。工具轮非流式，最终回答流式。第一次调用要求 `tool_choice:required`，模型必须先查词典，不能凭记忆冒充词典内容。
+- 每次对话最多 4 轮 provider 调用、10 次工具调用。工具轮非流式，最终回答流式。第一次调用要求 `tool_choice:required`，模型必须先查词典，不能凭记忆冒充词典内容。
 - `search_words` 一次查全部词典，精确匹配排在前缀匹配前，同一词头只保留一条，最多 10 条；词头索引用二分查找，不扫全表。
 - `search_entries` 先在词头前缀内取候选，再按正文子串筛选，返回片段、命中总数、扫描数和 `has_more`。适合“MT 里和现金有关的 10 条”这类请求，不用模型自己逐个查。
 - 正文去 HTML、解常见实体、截断到 1200 字，超出时 `truncated` 为 `true`。
@@ -464,9 +467,10 @@ data: {"message":"provider timeout","partial":true}
 ### 实现
 
 - `src/ai.rs`：provider HTTP（ureq，rustls，keep-alive）：非流式工具轮、流式回答轮、SSE 解析、超时与错误分类；不依赖 actix，可对着本地 TCP stub 单测。
-- `src/aitools.rs`：四个工具的 schema 与执行、正文去 HTML 与截断、系统提示的词典清单和当前词条摘要。
+- `src/aitools.rs`：八个工具的 schema 与执行、正文去 HTML 与截断、系统提示的词典清单和当前词条摘要。
 - `src/mdict.rs`：词头二分前缀搜索（大小写变体各查一次，命中即停）。
-- `src/main.rs`：请求校验、两轮 loop、SSE 输出、并发上限。
+- `src/chat.rs`：请求校验、四轮 loop、SSE 输出、并发上限。
+- `src/main.rs`：路由、静态资源、WebSocket 与启动。
 
 ## 性能（Linux 实测：Debian 13，4 vCPU，8 GB）
 

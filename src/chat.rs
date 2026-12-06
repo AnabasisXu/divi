@@ -342,7 +342,7 @@ fn run_chat(
                 call_term(&call.args).unwrap_or_else(|| call.name.clone()),
                 outcome.summary
             ));
-            if aitools::SEARCH_TOOLS.contains(&call.name.as_str()) {
+            if aitools::is_search_tool(&call.name) {
                 searched = true;
                 if outcome.found() {
                     hit = true;

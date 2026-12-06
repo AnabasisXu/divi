@@ -17,19 +17,6 @@ use std::sync::Arc;
 /// Tool executions allowed per question. The loop is multi-round now, so the
 /// budget has to cover a correction round, not just one blind query.
 pub(crate) const MAX_TOOL_CALLS: usize = 10;
-/// Tools that answer by finding entries. A round that only ran utilities does
-/// not earn a correction round, so the chat loop needs this list; it lives next
-/// to the schemas so a new tool is added in one place.
-pub(crate) const SEARCH_TOOLS: &[&str] = &[
-    "search_glosses",
-    "search_words",
-    "search_entries",
-    "lookup_concept",
-    "lookup_word",
-    "get_entry",
-    "reverse_lookup",
- ];
-
 /// Entry text is cut here before it reaches the provider.
 pub(crate) const ENTRY_CHARS: usize = 1200;
 const MAX_ROWS: usize = 10;
@@ -263,20 +250,43 @@ pub(crate) fn schemas(dicts: &[Arc<Dict>]) -> Value {
     )
 }
 
+/// One dispatch entry. The schema stays in `schemas()` because the model-facing
+/// JSON is the contract; this table is the single authority for names,
+/// dispatch, and the search flag.
+struct Tool {
+    name: &'static str,
+    search: bool,
+    run: fn(&[Arc<Dict>], &ToolCall) -> Outcome,
+}
+
+const TOOLS: &[Tool] = &[
+    Tool { name: "list_dictionaries", search: false, run: run_list },
+    Tool { name: "search_words", search: true, run: search },
+    Tool { name: "search_entries", search: true, run: search_entries },
+    Tool { name: "search_glosses", search: true, run: search_glosses },
+    Tool { name: "lookup_concept", search: true, run: lookup_concept },
+    Tool { name: "reverse_lookup", search: true, run: reverse },
+    Tool { name: "get_entry", search: true, run: get },
+    Tool { name: "lookup_word", search: true, run: lookup },
+];
+
 /// Run one call. Read-only and cheap enough for the blocking pool; the chat
-/// loop runs up to six of these in parallel.
+/// loop runs up to ten of these per question.
 pub(crate) fn execute(dicts: &[Arc<Dict>], call: &ToolCall) -> Outcome {
-    match call.name.as_str() {
-        "list_dictionaries" => list(dicts),
-        "search_words" => search(dicts, call),
-        "search_entries" => search_entries(dicts, call),
-        "search_glosses" => search_glosses(dicts, call),
-        "reverse_lookup" => reverse(dicts, call),
-        "lookup_concept" => lookup_concept(dicts, call),
-        "get_entry" => get(dicts, call),
-        "lookup_word" => lookup(dicts, call),
-        other => Outcome::error(&format!("unknown tool {other:?}")),
+    match TOOLS.iter().find(|tool| tool.name == call.name) {
+        Some(tool) => (tool.run)(dicts, call),
+        None => Outcome::error(&format!("unknown tool {:?}", call.name)),
     }
+}
+
+fn run_list(dicts: &[Arc<Dict>], _: &ToolCall) -> Outcome {
+    list(dicts)
+}
+
+/// Whether a round that ran this tool counts as a search attempt. Utilities do
+/// not earn a correction round.
+pub(crate) fn is_search_tool(name: &str) -> bool {
+    TOOLS.iter().any(|tool| tool.name == name && tool.search)
 }
 
 /// Out-of-range `dict`: name the ids that exist, otherwise the model retries
@@ -1402,5 +1412,44 @@ mod tests {
         let limited = rank_and_dedup(vec![row(0, "a", 1)], vec![row(0, "ab", 2)], 1);
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].word, "a");
+    }
+
+    #[test]
+    fn schema_names_match_the_registry() {
+        let names: Vec<String> = schemas(&[])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|schema| schema["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        let expected: Vec<String> = TOOLS
+            .iter()
+            .filter(|tool| tool.name != "lookup_concept")
+            .map(|tool| tool.name.to_string())
+            .collect();
+        assert_eq!(names, expected);
+        assert!(TOOLS.iter().any(|tool| tool.name == "lookup_concept"));
+    }
+
+    #[test]
+    fn readme_tool_contract_matches() {
+        let readme = include_str!("../README.md");
+        let start = readme.find("| 工具 | 参数 | 返回 |").expect("tool table");
+        let names: Vec<String> = readme[start..]
+            .lines()
+            .skip(2)
+            .take_while(|line| line.trim_start().starts_with("| `"))
+            .map(|line| {
+                line.trim_start()
+                    .trim_start_matches("| `")
+                    .split('`')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect();
+        let expected: Vec<String> = TOOLS.iter().map(|tool| tool.name.to_string()).collect();
+        assert_eq!(names, expected);
+        assert!(readme.contains("每次对话最多 4 轮 provider 调用、10 次工具调用"));
     }
 }

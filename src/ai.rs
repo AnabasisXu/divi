@@ -24,7 +24,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MIN_TIMEOUT_SECS: u64 = 5;
 const MAX_TIMEOUT_SECS: u64 = 600;
 
-/// One provider round, from `PREV_AI_TIMEOUT` (seconds) with a 60 s default.
+/// One provider round, from `PREV_AI_TIMEOUT` (seconds) with a 120 s default.
 fn request_timeout() -> Duration {
     timeout_from(std::env::var("PREV_AI_TIMEOUT").ok().as_deref())
 }
