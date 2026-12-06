@@ -2219,7 +2219,6 @@ def run_chat_ui(ctx, args):
                     check(len(after.get("sessions") or []) >= len(before.get("sessions") or []),
                           "new chat dropped stored sessions")
                     eq(after.get("active"), "", "new chat stayed attached to the old session")
-                    check(page.locator("#ai-empty").count() == 1, "empty state not restored")
 
                 step("new_chat_shortcut", new_chat_shortcut)
 

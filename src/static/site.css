@@ -511,36 +511,6 @@ body:not(.ai-open) #ai-split {
     color: #b3261e;
 }
 
-#ai-empty {
-    padding: 8px 2px;
-    font-size: 12px;
-    color: var(--muted);
-    line-height: 1.6;
-}
-
-#ai-empty .ai-sugs {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    margin-top: 8px;
-}
-
-.ai-sug {
-    padding: 5px 8px;
-    font-family: inherit;
-    font-size: 12px;
-    color: #333;
-    text-align: left;
-    background: #fff;
-    border: 1px solid var(--border-soft);
-    border-radius: 4px;
-    cursor: pointer;
-}
-
-.ai-sug:hover {
-    background: var(--row-hover);
-}
-
 #ai-state {
     flex: 0 0 auto;
     padding: 0 10px 4px;

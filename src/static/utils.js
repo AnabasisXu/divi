@@ -759,46 +759,9 @@ function ai_note(parent, text, cls) {
     return row;
 }
 
-function ai_remove_empty() {
-    var box = document.getElementById('ai-empty');
-    if (box && box.parentNode) box.parentNode.removeChild(box);
-}
-
-function ai_suggestion(text) {
-    var btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'ai-sug';
-    btn.textContent = text;
-    btn.addEventListener('click', function () {
-        els.aiInput.value = text;
-        els.aiInput.focus();
-        ai_autosize();
-    });
-    return btn;
-}
-
-function ai_render_empty() {
-    ai_remove_empty();
-    var box = document.createElement('div');
-    box.id = 'ai-empty';
-    var lead = document.createElement('div');
-    lead.textContent = '问词义、用法，或让 AI 查当前词典。';
-    box.appendChild(lead);
-    var sugs = document.createElement('div');
-    sugs.className = 'ai-sugs';
-    ['Dutch oven 是什么意思？',
-        '这个词在词典里怎么解释？',
-        '给我两个近义词和例句。'].forEach(function (text) {
-            sugs.appendChild(ai_suggestion(text));
-        });
-    box.appendChild(sugs);
-    els.aiLog.appendChild(box);
-}
-
 // Append a message object. For the assistant the child nodes are kept in
 // aiRefs so later events grow the same bubble instead of adding new rows.
 function ai_append_message(msg) {
-    ai_remove_empty();
     var el = document.createElement('div');
     el.className = 'ai-msg ' + msg.role;
     if (msg.role === 'user') {
@@ -896,7 +859,6 @@ function ai_open(focus) {
     state.ai.open = true;
     document.body.classList.add('ai-open');
     els.aiBtn.setAttribute('aria-expanded', 'true');
-    if (!els.aiLog.children.length) ai_render_empty();
     if (focus !== false) els.aiInput.focus();
 }
 
@@ -924,7 +886,6 @@ function ai_reset() {
     aiDraft = null;
     ai_autosize();
     ai_set_status('idle');
-    ai_render_empty();
 }
 
 // A new chat only detaches the panel from the stored session: the log keeps
@@ -1102,7 +1063,6 @@ function ai_cite_chip(c) {
 
 function ai_restore_message(m) {
     if (!m || (m.role !== 'user' && m.role !== 'assistant')) return;
-    ai_remove_empty();
     var el = document.createElement('div');
     el.className = 'ai-msg ' + m.role;
     if (m.role === 'user') {
@@ -1241,7 +1201,6 @@ function ai_history_pick(id) {
     });
     log.active = s.id;
     ailog_save(log);
-    if (!state.ai.messages.length) ai_render_empty();
     ai_set_status('idle');
     ai_history_close();
     ai_scroll(true);
