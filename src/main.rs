@@ -785,27 +785,65 @@ fn rpc_dispatch(
     }
 }
 
-fn param_str(params: &Value, at: usize) -> &str {
-    params.get(at).and_then(|p| p.as_str()).unwrap_or("")
+/// Positional RPC parameters. A missing or mistyped value is an error that
+/// names the method, instead of silently becoming a different query.
+struct Params<'a> {
+    method: &'a str,
+    values: &'a Value,
 }
 
-fn param_usize(params: &Value, at: usize, default: usize) -> usize {
-    params
-        .get(at)
-        .and_then(|p| p.as_u64())
-        .map(|n| n as usize)
-        .unwrap_or(default)
-}
+impl<'a> Params<'a> {
+    fn new(method: &'a str, values: &'a Value) -> Self {
+        Self { method, values }
+    }
 
-fn param_bool(params: &Value, at: usize) -> bool {
-    params.get(at).and_then(|p| p.as_bool()).unwrap_or(false)
+    fn text(&self, at: usize) -> Result<&'a str, String> {
+        self.values
+            .get(at)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{}: parameter {at} must be a string", self.method))
+    }
+
+    fn number(&self, at: usize) -> Result<usize, String> {
+        self.values
+            .get(at)
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .ok_or_else(|| {
+                format!("{}: parameter {at} must be a non-negative integer", self.method)
+            })
+    }
+
+    fn number_or(&self, at: usize, default: usize) -> Result<usize, String> {
+        match self.values.get(at) {
+            Some(_) => self.number(at),
+            None => Ok(default),
+        }
+    }
+
+    fn flag_or(&self, at: usize, default: bool) -> Result<bool, String> {
+        match self.values.get(at) {
+            None => Ok(default),
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("{}: parameter {at} must be a boolean", self.method)),
+        }
+    }
+
+    fn value(&self, at: usize) -> Result<Value, String> {
+        self.values
+            .get(at)
+            .cloned()
+            .ok_or_else(|| format!("{}: missing parameter {at}", self.method))
+    }
 }
 
 fn rpc_suggest_words(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
-    let q = param_str(params, 0);
-    let offset = param_usize(params, 1, 0);
-    let desc = param_bool(params, 2);
-    let regex = param_bool(params, 3);
+    let p = Params::new("suggest_words", params);
+    let q = p.text(0)?;
+    let offset = p.number_or(1, 0)?;
+    let desc = p.flag_or(2, false)?;
+    let regex = p.flag_or(3, false)?;
     let (hits, has_more) = dict.mdx.suggest_page(q, offset, PAGE_SIZE, desc, regex)?;
     let items: Vec<[Value; 2]> = hits.into_iter().map(|(w, k)| [json!(w), json!(k)]).collect();
     Ok(json!({"items": items, "has_more": has_more}))
@@ -814,8 +852,9 @@ fn rpc_suggest_words(_: &AppState, dict: &Dict, params: &Value) -> Result<Value,
 /// Total hits for the status bar. A separate method keeps paging O(page) while
 /// the count is the one full-index scan the search UI needs.
 fn rpc_count_words(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
-    let q = param_str(params, 0);
-    let regex = param_bool(params, 1);
+    let p = Params::new("count_words", params);
+    let q = p.text(0)?;
+    let regex = p.flag_or(1, false)?;
     Ok(json!({"hits": dict.mdx.count_matches(q, regex)?}))
 }
 
@@ -833,9 +872,10 @@ fn rpc_suggest_union(state: &AppState, params: &Value) -> Result<Value, String> 
     // An empty query is the browse case: each dictionary's first page, merged.
     // Taking one page per dictionary keeps this a PAGE_SIZE x dicts sort, not a
     // merge of every headword.
-    let q = param_str(params, 0).trim();
-    let desc = param_bool(params, 2);
-    let regex = param_bool(params, 3);
+    let p = Params::new("suggest_words", params);
+    let q = p.text(0)?.trim();
+    let desc = p.flag_or(2, false)?;
+    let regex = p.flag_or(3, false)?;
     let mut items = Vec::new();
     let mut failed = Vec::new();
     for dict in &state.dicts {
@@ -856,8 +896,9 @@ fn rpc_suggest_union(state: &AppState, params: &Value) -> Result<Value, String> 
 /// Union hit total: sum over dictionaries. A dictionary that fails to build
 /// its index is skipped here, matching `suggest_words` skipping it in the list.
 fn rpc_count_union(state: &AppState, params: &Value) -> Result<Value, String> {
-    let q = param_str(params, 0);
-    let regex = param_bool(params, 1);
+    let p = Params::new("count_words", params);
+    let q = p.text(0)?;
+    let regex = p.flag_or(1, false)?;
     let mut hits = 0usize;
     for dict in &state.dicts {
         if let Ok(n) = dict.mdx.count_matches(q, regex) {
@@ -878,7 +919,7 @@ fn union_items(mut items: Vec<(String, u32, usize)>) -> Vec<[Value; 3]> {
 }
 
 fn rpc_load_text(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
-    let k = param_usize(params, 0, 0) as u32;
+    let k = Params::new("load_text", params).number(0)? as u32;
     Ok(json!(dict.mdx.text(k)?.unwrap_or_default()))
 }
 
@@ -893,13 +934,14 @@ fn rpc_random(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String
 }
 
 fn rpc_initials(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
-    let count = param_usize(params, 0, 64);
+    let count = Params::new("initials", params).number_or(0, 64)?;
     Ok(json!(dict.mdx.anchors(count)?))
 }
 
 fn rpc_jump(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
-    let at = param_usize(params, 0, 0);
-    let desc = param_bool(params, 1);
+    let p = Params::new("jump", params);
+    let at = p.number(0)?;
+    let desc = p.flag_or(1, false)?;
     let n = dict.mdx.entry_count()?;
     let at = at.min(n.saturating_sub(1));
     let offset = if desc {
@@ -912,7 +954,7 @@ fn rpc_jump(_: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> 
 
 /// Broadcast the picked entry to every attached client of this dictionary.
 fn rpc_redirect(state: &AppState, dict: &Dict, params: &Value) -> Result<Value, String> {
-    let k = params.get(0).cloned().unwrap_or(Value::Null);
+    let k = Params::new("redirect", params).value(0)?;
     let _ = state.tx.send(
         json!({"event": "redirect", "dict": dict.id, "params": [k]}).to_string(),
     );

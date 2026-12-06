@@ -1144,6 +1144,21 @@ def _(ctx):
         eq(ws.rpc("suggest_words", [""], dict_id=99)["error"], "unknown dictionary", "unknown dict")
         raw = ws.rpc("suggest_words", [""], dict_id=None)["error"]
         eq(raw, "unknown dictionary", "missing dict")
+        eq(
+            ws.rpc("suggest_words", [1])["error"],
+            "suggest_words: parameter 0 must be a string",
+            "wrong query type",
+        )
+        eq(
+            ws.rpc("suggest_words", ["", "x"])["error"],
+            "suggest_words: parameter 1 must be a non-negative integer",
+            "wrong offset type",
+        )
+        eq(
+            ws.rpc("load_text", [])["error"],
+            "load_text: parameter 0 must be a non-negative integer",
+            "missing entry id",
+        )
     finally:
         ws.close()
 
