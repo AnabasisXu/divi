@@ -1334,7 +1334,15 @@ def perf_run(ctx, path, name, budget_start, budget_item):
 AI_FAST_TEXT = "Dutch oven：在被窝里放屁后把被子捂紧。"
 AI_ANSWER = "Dutch oven 指在被窝里放屁后把被子捂紧。"
 AI_DELTAS = ["Dutch oven ", "指在被窝里放屁后", "把被子捂紧。"]
-AI_TOOLS = ["get_entry", "list_dictionaries", "lookup_word", "search_entries", "search_words"]
+AI_TOOLS = [
+    "get_entry",
+    "list_dictionaries",
+    "lookup_word",
+    "reverse_lookup",
+    "search_entries",
+    "search_glosses",
+    "search_words",
+]
 
 
 def chat_messages(*turns):
