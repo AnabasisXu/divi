@@ -80,9 +80,9 @@ describe 的差距全部出在选词。模型给「智商/智力」，释义写�
 # 沙箱内
 cd ~/divi && cargo build --release --locked
 python3 tools/divitest.py corpus --host cloud --dest ~/divi-corpus --large
-~/prev-venv/bin/python tools/divitest.py run --suite all \
+~/divi-venv/bin/python tools/divitest.py run --suite all \
   --binary target/release/divi --corpus ~/divi-corpus \
-  --workdir ~/prev-work --artifacts ~/prev-artifacts
+  --workdir ~/divi-work --artifacts ~/divi-artifacts
 ```
 
 Playwright 走系统 Chromium（`/usr/bin/chromium`），可用 `DIVI_CHROMIUM` 覆盖；不需要 `playwright install`。
