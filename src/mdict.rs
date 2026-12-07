@@ -3,6 +3,7 @@
 //! Opening a container parses the header and block tables only; the key section
 //! is decompressed on first lookup. Resources are indexed on first request.
 
+use crate::cache;
 use encoding_rs::Encoding;
 use flate2::read::ZlibDecoder;
 use memmap2::Mmap;
@@ -13,6 +14,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::time::UNIX_EPOCH;
 
 fn be_u16(d: &[u8], i: usize) -> u16 {
     u16::from_be_bytes([d[i], d[i + 1]])
@@ -272,6 +274,12 @@ struct MdxLayout {
 /// dictionaries stays cheap until one is actually browsed.
 pub(crate) struct Mdx {
     map: Mmap,
+    path: PathBuf,
+    /// Length and mtime of the mapped file when it was opened; the key-index
+    /// cache is only valid for exactly this version.
+    file_meta: FileMeta,
+    /// Cache slot name, filled when the index is first needed.
+    slot: OnceLock<Option<String>>,
     codec: Option<&'static Encoding>,
     num_entries: u64,
     layout: MdxLayout,
@@ -279,6 +287,14 @@ pub(crate) struct Mdx {
     record_total: u64,
     blocks: Vec<RecordBlock>,
     index: OnceLock<Result<KeyIndex, String>>,
+}
+
+/// The identity a cached key index is valid for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileMeta {
+    len: u64,
+    secs: u64,
+    nanos: u32,
 }
 
 impl Mdx {
@@ -325,12 +341,50 @@ impl Mdx {
         Ok(out)
     }
 
-    /// Decompress the key section on first use; failures are cached too.
+    /// Load the key index from the on-disk cache, or build it and cache the
+    /// result. Failures are cached too, so a damaged dictionary is not retried
+    /// on every request.
     pub(crate) fn index(&self) -> Result<&KeyIndex, String> {
         self.index
-            .get_or_init(|| self.build_index().map_err(|e| e.to_string()))
+            .get_or_init(|| match self.load_cache() {
+                Some(index) => Ok(index),
+                None => self
+                    .build_index()
+                    .map(|index| {
+                        self.store_cache(&index);
+                        index
+                    })
+                    .map_err(|e| e.to_string()),
+            })
             .as_ref()
             .map_err(|e| e.clone())
+    }
+
+    /// Cache slot for this file: its canonical path, hashed. Filled on first
+    /// use so startup does not canonicalize every dictionary.
+    fn cache_slot(&self) -> Option<&str> {
+        self.slot
+            .get_or_init(|| {
+                let canonical = fs::canonicalize(&self.path).ok()?;
+                Some(cache::slot(&canonical))
+            })
+            .as_deref()
+    }
+
+    fn cache_path(&self) -> Option<PathBuf> {
+        Some(cache::dir()?.join(self.cache_slot()?))
+    }
+
+    fn load_cache(&self) -> Option<KeyIndex> {
+        let bytes = cache::load(&self.cache_path()?)?;
+        decode_key_index(&bytes, self.file_meta)
+    }
+
+    fn store_cache(&self, index: &KeyIndex) {
+        let Some(path) = self.cache_path() else {
+            return;
+        };
+        cache::store(&path, &encode_key_index(index, self.file_meta));
     }
 
     fn build_index(&self) -> io::Result<KeyIndex> {
@@ -793,8 +847,22 @@ pub(crate) fn open(path: &Path) -> io::Result<Mdx> {
     }
     let total: u64 = blocks.iter().map(|b| b.decomp as u64).sum();
 
+    let meta = file.metadata()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let file_meta = FileMeta {
+        len: meta.len(),
+        secs: modified.map(|d| d.as_secs()).unwrap_or(0),
+        nanos: modified.map(|d| d.subsec_nanos()).unwrap_or(0),
+    };
+
     Ok(Mdx {
         map,
+        path: path.to_path_buf(),
+        file_meta,
+        slot: OnceLock::new(),
         codec,
         num_entries,
         layout: MdxLayout {
@@ -808,6 +876,115 @@ pub(crate) fn open(path: &Path) -> io::Result<Mdx> {
         record_total: total,
         blocks,
         index: OnceLock::new(),
+    })
+}
+
+// ---------------------------------------------------------------- key cache
+
+const CACHE_MAGIC: &[u8; 8] = b"DIVIKEY\0";
+const CACHE_VERSION: u32 = 2;
+
+/// One serialized `KeyIndex`: header, the headwords, the offset arrays, the
+/// lookup order, then a checksum over everything before it. The lowercased
+/// copy is derived data, so it is rebuilt on load instead of stored; that
+/// halves the file for scripts with little case folding.
+fn encode_key_index(index: &KeyIndex, meta: FileMeta) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(CACHE_MAGIC);
+    out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
+    out.extend_from_slice(&meta.len.to_le_bytes());
+    out.extend_from_slice(&meta.secs.to_le_bytes());
+    out.extend_from_slice(&meta.nanos.to_le_bytes());
+    out.extend_from_slice(&(index.words.len() as u32).to_le_bytes());
+    for word in &index.words {
+        out.extend_from_slice(&(word.len() as u32).to_le_bytes());
+        out.extend_from_slice(word.as_bytes());
+    }
+    for start in &index.starts {
+        out.extend_from_slice(&start.to_le_bytes());
+    }
+    for end in &index.ends {
+        out.extend_from_slice(&end.to_le_bytes());
+    }
+    for id in &index.sorted {
+        out.extend_from_slice(&id.to_le_bytes());
+    }
+    let checksum = cache::fnv1a(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    out
+}
+
+/// Bounds-checked reader over a cache entry.
+struct Cursor<'a> {
+    d: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.at.checked_add(n)?;
+        let slice = self.d.get(self.at..end)?;
+        self.at = end;
+        Some(slice)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        self.take(4)?.try_into().ok().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        self.take(8)?.try_into().ok().map(u64::from_le_bytes)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let len = self.u32()? as usize;
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+}
+
+/// `None` for a truncated, damaged, or out-of-date entry. The caller rebuilds.
+fn decode_key_index(bytes: &[u8], meta: FileMeta) -> Option<KeyIndex> {
+    let split = bytes.len().checked_sub(8)?;
+    let (body, checksum) = bytes.split_at(split);
+    let checksum = u64::from_le_bytes(checksum.try_into().ok()?);
+    if checksum != cache::fnv1a(body) {
+        return None;
+    }
+    let mut c = Cursor { d: body, at: 0 };
+    if c.take(8)? != &CACHE_MAGIC[..] || c.u32()? != CACHE_VERSION {
+        return None;
+    }
+    if c.u64()? != meta.len || c.u64()? != meta.secs || c.u32()? != meta.nanos {
+        return None;
+    }
+    let count = c.u32()? as usize;
+    // 4 bytes of headword length plus the three fixed-width arrays.
+    if count.checked_mul(24)?.checked_add(c.at)? > body.len() {
+        return None;
+    }
+    let words = (0..count).map(|_| c.string()).collect::<Option<Vec<String>>>()?;
+    let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+    let mut starts = Vec::with_capacity(count);
+    for _ in 0..count {
+        starts.push(c.u64()?);
+    }
+    let mut ends = Vec::with_capacity(count);
+    for _ in 0..count {
+        ends.push(c.u64()?);
+    }
+    let mut sorted = Vec::with_capacity(count);
+    for _ in 0..count {
+        sorted.push(c.u32()?);
+    }
+    if c.at != body.len() {
+        return None;
+    }
+    Some(KeyIndex {
+        words,
+        sorted,
+        starts,
+        ends,
+        lower,
     })
 }
 
@@ -1233,5 +1410,57 @@ mod tests {
         let m = WordMatcher::new("(?-i)^[A-Z]", true).expect("matcher");
         assert!(m.hit("Alpha", "alpha"));
         assert!(!m.hit("alpha", "alpha"));
+    }
+
+    fn sample_index() -> KeyIndex {
+        let words: Vec<String> = ["Alpha", "beta", "Gamma"].iter().map(|w| w.to_string()).collect();
+        let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
+        let sorted = vec![0u32, 2, 1];
+        KeyIndex {
+            words,
+            sorted,
+            starts: vec![100, 200, 300],
+            ends: vec![150, 250, 400],
+            lower,
+        }
+    }
+
+    const SAMPLE_META: FileMeta = FileMeta {
+        len: 4242,
+        secs: 1_700_000_000,
+        nanos: 7,
+    };
+
+    #[test]
+    fn key_cache_round_trips() {
+        let index = sample_index();
+        let bytes = encode_key_index(&index, SAMPLE_META);
+        let back = decode_key_index(&bytes, SAMPLE_META).expect("valid entry");
+        assert_eq!(back.words, index.words);
+        assert_eq!(back.lower, index.lower);
+        assert_eq!(back.sorted, index.sorted);
+        assert_eq!(back.starts, index.starts);
+        assert_eq!(back.ends, index.ends);
+    }
+
+    #[test]
+    fn key_cache_rejects_a_different_file() {
+        let bytes = encode_key_index(&sample_index(), SAMPLE_META);
+        let other = FileMeta {
+            len: SAMPLE_META.len + 1,
+            ..SAMPLE_META
+        };
+        assert!(decode_key_index(&bytes, other).is_none());
+    }
+
+    #[test]
+    fn key_cache_rejects_damage() {
+        let bytes = encode_key_index(&sample_index(), SAMPLE_META);
+        for at in [0, bytes.len() / 2, bytes.len() - 1] {
+            let mut damaged = bytes.clone();
+            damaged[at] ^= 0xff;
+            assert!(decode_key_index(&damaged, SAMPLE_META).is_none(), "byte {at}");
+        }
+        assert!(decode_key_index(&bytes[..bytes.len() - 3], SAMPLE_META).is_none());
     }
 }

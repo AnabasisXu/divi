@@ -116,6 +116,17 @@ groups:
 
 组名还可以来自组文件：`$DIVI_GROUP_DIR/NAME.txt` 一行一个路径，`#` 起注释，相对路径按组文件所在目录解析；`-g ./path/file.txt` 也可直接给文件；`-g 成语词典` 直接选中词典名。判断顺序是配置里的 `groups:`、已存在的文件、`NAME.txt`、词典名。`-g` 可重复，与位置参数叠加；未知组会列出可用的组名并以退出码 2 结束。
 
+### 索引缓存
+
+第一次用某本词典时，`divi` 会解压词头、排序并写一份索引缓存；之后再打开同一本词典、切换词典或在多词典里联合查询，直接读缓存，不再重算。
+
+- 位置：Windows `%LOCALAPPDATA%\divi\cache\keys`；Linux `$XDG_CACHE_HOME/divi/keys`（默认 `~/.cache/divi/keys`）
+- 词典文件的大小或修改时间变了，旧缓存自动作废重建
+- 单本词典的缓存超过 256 MB 不写；缓存总量超过 2 GB 时按最旧删除
+- `DIVI_CACHE_DIR` 指定缓存根目录（默认 `%LOCALAPPDATA%\divi\cache`，键索引在其下的 `keys`），`DIVI_NO_CACHE=1` 关闭缓存
+
+实测 437 MB 的词典首次查词 181 ms，命中缓存后 79 ms；33 本共 2.7 GB 的词典组 9.1 s 降到 3.1 s（Windows，NVMe，release）。
+
 ## 命令行：查词、问答、按意思找词
 
 没有子命令词，参数决定行为。

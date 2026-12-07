@@ -25,8 +25,10 @@ pub(crate) struct Dict {
     gloss: OnceLock<Option<GlossIndex>>,
     /// Identity of the files behind `id`. Resource URLs carry only the runtime
     /// dictionary index, so this is what tells the browser's cache that the
-    /// dictionary occupying that index has been replaced.
-    fingerprint: String,
+    /// dictionary occupying that index has been replaced. Computed on the
+    /// first resource request; a server start with a thousand dictionaries
+    /// never needs it.
+    fingerprint: OnceLock<String>,
 }
 
 /// One resource body plus the headers the HTTP layer should send.
@@ -52,7 +54,6 @@ impl Dict {
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
-        let fingerprint = dict_fingerprint(&path);
         Dict {
             id,
             name,
@@ -60,7 +61,7 @@ impl Dict {
             mdx,
             resources: OnceLock::new(),
             gloss: OnceLock::new(),
-            fingerprint,
+            fingerprint: OnceLock::new(),
         }
     }
 
@@ -95,7 +96,10 @@ impl Dict {
                 // not identity, so a long-lived entry may belong to whatever
                 // dictionary held this index when it was cached.
                 cache: "no-cache",
-                etag: Some(resource_etag(&self.fingerprint, &key)),
+                etag: Some(resource_etag(
+                    self.fingerprint.get_or_init(|| dict_fingerprint(&self.path)),
+                    &key,
+                )),
             }),
             Some(Err(e)) => ResourceLookup::Failed(format!("READ_ERROR: {e}")),
             None => ResourceLookup::Missing,

@@ -8,6 +8,7 @@
 
 mod ai;
 mod aitools;
+mod cache;
 mod chat;
 mod cli;
 mod config;
@@ -1324,10 +1325,11 @@ fn load_group(
     spec: &str,
     dict_dirs: &[PathBuf],
     config_groups: &std::collections::BTreeMap<String, Vec<String>>,
+    finder: &mut Finder,
 ) -> Result<Vec<String>, String> {
     if let Some(paths) = config_groups.get(spec) {
         // A bare name in a group is resolved under the dictionary search path.
-        return Ok(resolve_inputs(paths.clone(), dict_dirs));
+        return Ok(resolve_inputs(paths.clone(), dict_dirs, finder));
     }
     let direct = PathBuf::from(spec);
     let file = if direct.is_file() {
@@ -1336,7 +1338,7 @@ fn load_group(
         let dir = group_dir();
         let named = dir.join(format!("{spec}.txt"));
         if !named.is_file() {
-            if let Some(hit) = resolve_inputs(vec![spec.to_string()], dict_dirs)
+            if let Some(hit) = resolve_inputs(vec![spec.to_string()], dict_dirs, finder)
                 .into_iter()
                 .find(|path| Path::new(path).is_file())
             {
@@ -1407,6 +1409,13 @@ fn is_mdx(path: &Path) -> bool {
 }
 
 fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut dirs = Vec::new();
+    walk_tree(dir, out, &mut dirs);
+}
+
+/// Every `.mdx` and every directory below `dir`, in sorted order. Symlinks are
+/// skipped so a directory loop cannot hang the walk.
+fn walk_tree(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -1416,14 +1425,14 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
         let Ok(meta) = fs::symlink_metadata(&child) else {
             continue;
         };
-        // Symlinked directories can loop; direct symlinked files still work.
         if meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            walk_dir(&child, out);
+            dirs.push(child.clone());
+            walk_tree(&child, files, dirs);
         } else if is_mdx(&child) {
-            out.push(child);
+            files.push(child);
         }
     }
 }
@@ -1431,7 +1440,7 @@ fn walk_dir(dir: &Path, out: &mut Vec<PathBuf>) {
 /// A positional that is not an existing path is looked up by name under the
 /// configured directories, with or without the `.mdx` suffix. Explicit paths
 /// are never rewritten, so a local file always wins over a configured name.
-fn resolve_inputs(inputs: Vec<String>, dirs: &[PathBuf]) -> Vec<String> {
+fn resolve_inputs(inputs: Vec<String>, dirs: &[PathBuf], finder: &mut Finder) -> Vec<String> {
     inputs
         .into_iter()
         .map(|input| {
@@ -1440,8 +1449,10 @@ fn resolve_inputs(inputs: Vec<String>, dirs: &[PathBuf]) -> Vec<String> {
                 return input;
             }
             for dir in dirs {
+                // A group entry may name a directory, which then loads every
+                // dictionary below it.
                 for candidate in [dir.join(&input), dir.join(format!("{input}.mdx"))] {
-                    if candidate.is_file() {
+                    if candidate.exists() {
                         return candidate.to_string_lossy().into_owned();
                     }
                 }
@@ -1450,7 +1461,7 @@ fn resolve_inputs(inputs: Vec<String>, dirs: &[PathBuf]) -> Vec<String> {
             // one of the `dicts:` roots. Searching only after the direct
             // candidates keeps explicit paths instant.
             for dir in dirs {
-                if let Some(hit) = find_under(dir, &input) {
+                if let Some(hit) = finder.find_under(dir, &input) {
                     return hit.to_string_lossy().into_owned();
                 }
             }
@@ -1459,32 +1470,62 @@ fn resolve_inputs(inputs: Vec<String>, dirs: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// The first `.mdx` below `root` whose path ends with the requested text, or
-/// whose file name matches it. Sorted traversal keeps the pick deterministic.
-fn find_under(root: &Path, needle: &str) -> Option<PathBuf> {
-    let needle = needle.trim_end_matches('/');
-    if needle.is_empty() {
-        return None;
+/// Shorthand lookup below the `dicts:` roots. Walking a large tree is the
+/// expensive part, so each root is listed once per run and reused for every
+/// name that needs it.
+struct Finder {
+    /// Per `dicts:` root: the `.mdx` files and the directories below it.
+    walked: HashMap<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)>,
+}
+
+impl Finder {
+    fn new() -> Finder {
+        Finder {
+            walked: HashMap::new(),
+        }
     }
-    let with_ext = (!needle.ends_with(".mdx")).then(|| format!("{needle}.mdx"));
-    let mut found = Vec::new();
-    walk_dir(root, &mut found);
-    found.sort();
-    let needle_lower = needle.to_lowercase();
-    let ext_lower = with_ext.as_deref().map(str::to_lowercase);
-    found.into_iter().find(|path| {
-        let whole = path.to_string_lossy().to_lowercase();
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        name == needle_lower
-            || ext_lower.as_deref() == Some(name.as_str())
-            || whole.ends_with(&format!("/{needle_lower}"))
-            || ext_lower
-                .as_deref()
-                .is_some_and(|ext| whole.ends_with(&format!("/{ext}")))
-    })
+
+    /// The first `.mdx` below `root` whose path ends with the requested text,
+    /// or whose file name matches it; failing that, the first directory that
+    /// matches, so `10 百科/金融` works as a group entry too. Sorted traversal
+    /// keeps the pick deterministic.
+    fn find_under(&mut self, root: &Path, needle: &str) -> Option<PathBuf> {
+        let needle = needle.trim_end_matches('/');
+        if needle.is_empty() {
+            return None;
+        }
+        let with_ext = (!needle.ends_with(".mdx")).then(|| format!("{needle}.mdx"));
+        let (files, dirs) = self.walked.entry(root.to_path_buf()).or_insert_with(|| {
+            let mut files = Vec::new();
+            let mut dirs = Vec::new();
+            walk_tree(root, &mut files, &mut dirs);
+            files.sort();
+            dirs.sort();
+            (files, dirs)
+        });
+        let needle_lower = needle.to_lowercase();
+        let ext_lower = with_ext.as_deref().map(str::to_lowercase);
+        let matches = |path: &Path| {
+            // Config text is slash-normalized, but Windows renders walked
+            // paths with backslashes; compare in one form.
+            let whole = path.to_string_lossy().replace('\\', "/").to_lowercase();
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().replace('\\', "/").to_lowercase())
+                .unwrap_or_default();
+            name == needle_lower
+                || ext_lower.as_deref() == Some(name.as_str())
+                || whole.ends_with(&format!("/{needle_lower}"))
+                || ext_lower
+                    .as_deref()
+                    .is_some_and(|ext| whole.ends_with(&format!("/{ext}")))
+        };
+        files
+            .iter()
+            .find(|path| matches(path))
+            .or_else(|| dirs.iter().find(|path| matches(path)))
+            .cloned()
+    }
 }
 
 /// Expand files and directories into one deterministic, deduplicated list.
@@ -1694,7 +1735,10 @@ async fn main() -> std::io::Result<()> {
         None => base_config,
     };
     let dict_dirs: Vec<PathBuf> = config.dicts.iter().map(PathBuf::from).collect();
-    if groups.is_empty() {
+    // An explicit path on the command line says exactly what to load, so the
+    // configured `group:` only fills in when nothing was named. `-g` still
+    // adds to whatever was named.
+    if groups.is_empty() && inputs.is_empty() {
         groups = config
             .group
             .as_deref()
@@ -1705,8 +1749,9 @@ async fn main() -> std::io::Result<()> {
             })
             .unwrap_or_default();
     }
+    let mut finder = Finder::new();
     for spec in &groups {
-        match load_group(spec, &dict_dirs, &config.groups) {
+        match load_group(spec, &dict_dirs, &config.groups, &mut finder) {
             Ok(paths) => inputs.extend(paths),
             Err(e) => {
                 eprintln!("divi: {e}");
@@ -1723,7 +1768,7 @@ async fn main() -> std::io::Result<()> {
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
     }
-    let inputs = resolve_inputs(inputs, &dict_dirs);
+    let inputs = resolve_inputs(inputs, &dict_dirs, &mut finder);
     let base = normalize_base(&base);
     let files = discover(&inputs);
     if files.is_empty() {
@@ -2091,11 +2136,11 @@ mod tests {
         let target = dir.join("成语词典.mdx");
         fs::copy(&fixture, &target).unwrap();
 
-        let got = load_group("成语词典", std::slice::from_ref(&dir), &Default::default()).unwrap();
+        let got = load_group("成语词典", std::slice::from_ref(&dir), &Default::default(), &mut Finder::new()).unwrap();
         assert_eq!(got, vec![target.to_string_lossy()]);
-        let got = load_group("成语词典.mdx", std::slice::from_ref(&dir), &Default::default()).unwrap();
+        let got = load_group("成语词典.mdx", std::slice::from_ref(&dir), &Default::default(), &mut Finder::new()).unwrap();
         assert_eq!(got, vec![target.to_string_lossy()]);
-        assert!(load_group("no such word", std::slice::from_ref(&dir), &Default::default()).is_err());
+        assert!(load_group("no such word", std::slice::from_ref(&dir), &Default::default(), &mut Finder::new()).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2115,14 +2160,28 @@ mod tests {
                 "missing name".to_string(),
             ],
             std::slice::from_ref(&dir),
+            &mut Finder::new(),
         );
         assert_eq!(resolved[0], target.to_string_lossy());
         assert_eq!(resolved[1], target.to_string_lossy());
         assert_eq!(resolved[2], "missing name");
 
+        // A group entry may name a directory below the search path.
+        let subdir = dir.join("sub dir");
+        fs::create_dir_all(&subdir).unwrap();
+        let got = resolve_inputs(
+            vec!["sub dir".to_string()],
+            std::slice::from_ref(&dir),
+            &mut Finder::new(),
+        );
+        assert_eq!(got, vec![subdir.to_string_lossy()]);
+
         // An explicit path is used as given, never searched.
         let explicit = target.to_string_lossy().into_owned();
-        assert_eq!(resolve_inputs(vec![explicit.clone()], &[]), vec![explicit]);
+        assert_eq!(
+            resolve_inputs(vec![explicit.clone()], &[], &mut Finder::new()),
+            vec![explicit]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2136,15 +2195,34 @@ mod tests {
         let target = nested.join("反查成语典.mdx");
         fs::copy(&fixture, &target).unwrap();
 
-        // Bare file name and relative sub-path both find the nested dictionary.
-        for needle in ["反查成语典", "7 成语典故/00 反查/反查成语典.mdx"] {
-            let got = resolve_inputs(vec![needle.to_string()], std::slice::from_ref(&dir));
+        // Bare file name, a path from the root, and a middle segment all find
+        // the nested dictionary.
+        for needle in [
+            "反查成语典",
+            "7 成语典故/00 反查/反查成语典.mdx",
+            "00 反查/反查成语典.mdx",
+        ] {
+            let got = resolve_inputs(
+                vec![needle.to_string()],
+                std::slice::from_ref(&dir),
+                &mut Finder::new(),
+            );
             assert_eq!(got, vec![target.to_string_lossy()], "needle {needle}");
         }
+        // A middle-segment directory resolves to the directory, which then
+        // loads every dictionary below it.
+        let got = resolve_inputs(
+            vec!["00 反查".to_string()],
+            std::slice::from_ref(&dir),
+            &mut Finder::new(),
+        );
+        assert_eq!(got, vec![nested.to_string_lossy()], "directory needle");
+
         // Backslashes are accepted in every path form.
         let got = resolve_inputs(
             vec![r"7 成语典故\00 反查\反查成语典".to_string()],
             std::slice::from_ref(&dir),
+            &mut Finder::new(),
         );
         assert_eq!(got, vec![target.to_string_lossy()]);
         let _ = fs::remove_dir_all(&dir);
